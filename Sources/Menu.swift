@@ -293,14 +293,39 @@ struct MenuPanel: View {
                     Note("Downloads Kokoro-82M (~170 MB) via uv + MLX. Runs 100% locally on Apple Silicon.")
                 }
             }
-            voiceSection("macOS voices", options: me.speaker.systemVoices)
-            Note("Neural voices run locally on Apple Silicon via Kokoro-82M. For better macOS voices, download Premium voices like Zoe or Ava in System Settings › Accessibility › Read & Speak.")
-            Button("Download Apple Premium voices…") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility?SpokenContent") {
-                    NSWorkspace.shared.open(url)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("System voice").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 4)
+                Card {
+                    let on = me.speaker.selected.id == Speaker.macOSDefault.id
+                    Button {
+                        me.speaker.voiceID = Speaker.macOSDefault.id
+                        Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName).") }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(Speaker.macOSDefault.label).font(.system(size: 13, weight: on ? .medium : .regular)).lineLimit(1)
+                            Spacer(minLength: 8)
+                            Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(me.look.color).opacity(on ? 1 : 0)
+                        }
+                        .padding(.horizontal, 12).frame(height: 36).background(.primary.opacity(on ? 0.045 : 0)).contentShape(.rect)
+                    }
+                    .buttonStyle(Hover()).accessibilityAddTraits(on ? .isSelected : [])
+                    Line(inset: 12)
+                    Button {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility?SpokenContent") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("Change voice in System Settings…").font(.system(size: 13))
+                            Spacer(minLength: 8)
+                            Image(systemName: "arrow.up.forward").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12).frame(height: 36).contentShape(.rect)
+                    }
+                    .buttonStyle(Hover())
                 }
+                Note("Uses the default System Voice from macOS Accessibility › Read & Speak.")
             }
-            .buttonStyle(.link).font(.system(size: 12)).padding(.horizontal, 4)
         } else {
             Note("Fen speaks replies and questions out loud locally using Kokoro-82M (MLX) or macOS voices. Audio never leaves this Mac.")
         }
@@ -312,7 +337,7 @@ struct MenuPanel: View {
             Card {
                 ForEach(Array(options.enumerated()), id: \.element.id) { i, option in
                     if i > 0 { Line(inset: 12) }
-                    let on = me.speaker.selected?.id == option.id
+                    let on = me.speaker.selected.id == option.id
                     Button {
                         me.speaker.voiceID = option.id
                         Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName).") }

@@ -46,20 +46,11 @@ import Observation
         let quality: Int
 
         var badge: String? {
-            switch engine {
-            case .kokoro: "Neural"
-            case .system: quality >= 3 ? "Premium" : quality == 2 ? "Enhanced" : nil
-            }
+            engine == .kokoro ? "Neural" : nil
         }
     }
 
-    struct RawVoice {
-        let id: String
-        let name: String
-        let language: String
-        let quality: Int
-        let isNovelty: Bool
-    }
+    static let macOSDefault = Option(id: "system:default", name: "macOS Default", label: "macOS Default", language: "", engine: .system, quality: 1)
 
     static let kokoroVoices: [Option] = [
         Option(id: "kokoro:af_heart", name: "Heart", label: "Heart (US)", language: "en-US", engine: .kokoro, quality: 4),
@@ -407,9 +398,8 @@ for line in sys.stdin:
     private(set) var word = 0
     private(set) var level = 0.0
     private(set) var kokoroInstalled = false
-    private(set) var systemVoices: [Option] = []
 
-    var available: [Option] { (kokoroInstalled ? Self.kokoroVoices : []) + systemVoices }
+    var available: [Option] { (kokoroInstalled ? Self.kokoroVoices : []) + [Self.macOSDefault] }
 
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
     @ObservationIgnored private let synthBridge = SynthBridge()
@@ -446,20 +436,20 @@ for line in sys.stdin:
 
     func refresh() {
         kokoroInstalled = FileManager.default.isExecutableFile(atPath: Self.kokoroPython.path)
-        let raw = AVSpeechSynthesisVoice.speechVoices().map {
-            RawVoice(id: $0.identifier, name: $0.name, language: $0.language, quality: $0.quality.rawValue, isNovelty: $0.voiceTraits.contains(.isNoveltyVoice))
-        }
-        systemVoices = Self.curate(raw)
     }
 
-    var selected: Option? {
-        if let match = available.first(where: { $0.id == voiceID }) { return match }
-        return kokoroInstalled ? Self.kokoroVoices.first : systemVoices.first
+    var selected: Option {
+        if voiceID == Self.macOSDefault.id { return Self.macOSDefault }
+        if kokoroInstalled {
+            return Self.kokoroVoices.first { $0.id == voiceID } ?? Self.kokoroVoices[0]
+        }
+        return Self.macOSDefault
     }
 
     var summary: String {
         guard on else { return "Off" }
-        return selected?.label.replacingOccurrences(of: #"\s*\([^)]*\)$"#, with: "", options: .regularExpression) ?? "On"
+        if selected.id == Self.macOSDefault.id { return "macOS Default" }
+        return selected.label.replacingOccurrences(of: #"\s*\([^)]*\)$"#, with: "", options: .regularExpression)
     }
 
     func warm() async {
@@ -507,7 +497,8 @@ for line in sys.stdin:
         let clean = Self.spoken(text)
         guard on, !clean.isEmpty, !Task.isCancelled else { return }
         stop()
-        if let choice = selected, choice.engine == .kokoro, kokoroInstalled {
+        let choice = selected
+        if choice.engine == .kokoro, kokoroInstalled {
             let rawVoice = String(choice.id.dropFirst("kokoro:".count))
             do {
                 let url = try await kokoro.synthesize(text: clean, voice: rawVoice, speed: pace.kokoroSpeed)
@@ -572,10 +563,6 @@ for line in sys.stdin:
 
     private func saySystem(_ clean: String) async {
         let utterance = AVSpeechUtterance(string: clean)
-        let systemPick = systemVoices.first { $0.id == voiceID } ?? systemVoices.first
-        utterance.voice = systemPick.flatMap { AVSpeechSynthesisVoice(identifier: $0.id) }
-            ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
-            ?? AVSpeechSynthesisVoice(language: "en-US")
         utterance.rate = pace.rate
         let id = ObjectIdentifier(utterance)
         await withTaskCancellationHandler {
@@ -648,67 +635,7 @@ for line in sys.stdin:
         }
     }
 
-    // MARK: Voice curation & text cleanup
-
-    private static let regionNames: [String: String] = [
-        "US": "US", "GB": "UK", "AU": "AU", "IN": "IN", "IE": "IE",
-        "ZA": "ZA", "CA": "CA", "NZ": "NZ", "SG": "SG",
-    ]
-
-    private static func localeParts(_ raw: String) -> (lang: String, region: String) {
-        let base = raw.split(separator: "@", maxSplits: 1).first.map(String.init) ?? raw
-        let parts = base.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
-        let lang = parts.first?.lowercased() ?? "en"
-        let region = parts.count > 1 ? parts[1].uppercased() : ""
-        return (lang, region)
-    }
-
-    static func label(name: String, identifier: String, language: String) -> String {
-        let (_, code) = localeParts(language)
-        let region = regionNames[code] ?? code
-        return region.isEmpty ? name : "\(name) (\(region))"
-    }
-
-    private static func score(_ v: RawVoice) -> Int {
-        v.quality * 10 + (v.id.contains("super-compact") ? 0 : 2) + (v.id.contains("premium") ? 5 : 0)
-    }
-
-    static func curate(_ raw: [RawVoice], preferredLocale: String = Locale.current.identifier) -> [Option] {
-        let pref = localeParts(preferredLocale)
-        let kept = raw.filter { v in
-            guard !v.isNovelty else { return false }
-            let id = v.id.lowercased()
-            if id.contains(".eloquence.") || id.hasPrefix("com.apple.speech.synthesis.voice.") || id.contains("siri") { return false }
-            let lang = localeParts(v.language).lang
-            return lang == pref.lang || lang == "en"
-        }
-        var best: [String: RawVoice] = [:]
-        for v in kept {
-            let key = "\(v.name.lowercased())|\(v.language.lowercased().replacingOccurrences(of: "_", with: "-"))"
-            if let existing = best[key], score(existing) >= score(v) { continue }
-            best[key] = v
-        }
-        let options = best.values.map { v in
-            Option(
-                id: v.id,
-                name: v.name,
-                label: label(name: v.name, identifier: v.id, language: v.language),
-                language: v.language,
-                engine: .system,
-                quality: v.quality
-            )
-        }
-        return options.sorted { a, b in
-            if a.quality != b.quality { return a.quality > b.quality }
-            let ap = localeParts(a.language), bp = localeParts(b.language)
-            let aExact = ap.lang == pref.lang && ap.region == pref.region
-            let bExact = bp.lang == pref.lang && bp.region == pref.region
-            if aExact != bExact { return aExact }
-            let aLang = ap.lang == pref.lang, bLang = bp.lang == pref.lang
-            if aLang != bLang { return aLang }
-            return a.label < b.label
-        }
-    }
+    // MARK: Text cleanup
 
     static func spoken(_ text: String) -> String {
         var s = text
@@ -729,29 +656,7 @@ for line in sys.stdin:
         Guard.must(spoken("⌘A › **Hello** `world`\n__done__") == "Command A , Hello world done", "spoken markdown cleanup")
         Guard.must(spoken("## Title\n   line   two  ") == "Title line two", "spoken heading and whitespace")
 
-        Guard.must(label(name: "Zoe", identifier: "com.apple.voice.premium.en-US.Zoe", language: "en-US") == "Zoe (US)", "label Zoe US")
-        Guard.must(label(name: "Daniel", identifier: "com.apple.voice.compact.en-GB.Daniel", language: "en-GB") == "Daniel (UK)", "label Daniel UK")
-        Guard.must(label(name: "Samantha", identifier: "com.apple.voice.compact.en-US.Samantha", language: "en-US") == "Samantha (US)", "label Samantha US")
-
-        let sample = [
-            RawVoice(id: "com.apple.eloquence.en-US.Eddy", name: "Eddy", language: "en-US", quality: 1, isNovelty: false),
-            RawVoice(id: "com.apple.speech.synthesis.voice.Zarvox", name: "Zarvox", language: "en-US", quality: 1, isNovelty: true),
-            RawVoice(id: "com.apple.speech.synthesis.voice.Albert", name: "Albert", language: "en-US", quality: 1, isNovelty: false),
-            RawVoice(id: "com.apple.siri.natural.Simone", name: "Voice 2", language: "en-US", quality: 2, isNovelty: false),
-            RawVoice(id: "com.apple.siri.natural.Minji", name: "Voice 2", language: "ko-KR", quality: 2, isNovelty: false),
-            RawVoice(id: "com.apple.voice.super-compact.en-US.Samantha", name: "Samantha", language: "en-US", quality: 1, isNovelty: false),
-            RawVoice(id: "com.apple.voice.compact.en-US.Samantha", name: "Samantha", language: "en-US", quality: 1, isNovelty: false),
-            RawVoice(id: "com.apple.voice.enhanced.en-GB.Daniel", name: "Daniel", language: "en-GB", quality: 2, isNovelty: false),
-            RawVoice(id: "com.apple.voice.premium.en-US.Zoe", name: "Zoe", language: "en-US", quality: 3, isNovelty: false),
-        ]
-        let curated = curate(sample, preferredLocale: "en_US")
-        Guard.must(curated.map(\.id) == [
-            "com.apple.voice.premium.en-US.Zoe",
-            "com.apple.voice.enhanced.en-GB.Daniel",
-            "com.apple.voice.compact.en-US.Samantha",
-        ], "curate order and filtering: \(curated.map(\.id))")
-        Guard.must(curated[0].badge == "Premium" && curated[1].badge == "Enhanced" && curated[2].badge == nil, "system voice badges")
-
+        Guard.must(macOSDefault.id == "system:default" && macOSDefault.label == "macOS Default" && macOSDefault.engine == .system && macOSDefault.badge == nil, "macOS default option")
         Guard.must(!kokoroVoices.isEmpty && kokoroVoices[0].id == "kokoro:af_heart" && kokoroVoices[0].badge == "Neural", "kokoro presets")
         Guard.must(Pace.slow.rate < Pace.normal.rate && Pace.normal.rate < Pace.fast.rate, "pace ordering")
         Guard.must(Pace.slow.kokoroSpeed < Pace.normal.kokoroSpeed && Pace.normal.kokoroSpeed < Pace.fast.kokoroSpeed, "kokoro speed ordering")
