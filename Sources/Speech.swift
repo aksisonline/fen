@@ -161,12 +161,53 @@ for line in sys.stdin:
 
     // MARK: Warm Kokoro MLX worker
 
+    private final class LineReader: @unchecked Sendable {
+        private let handle: FileHandle
+        private let lock = NSLock()
+        private var buffer = Data()
+
+        init(handle: FileHandle, onLine: @escaping @MainActor (String) -> Void, onEOF: @escaping @MainActor () -> Void) {
+            self.handle = handle
+            handle.readabilityHandler = { [weak self] fh in
+                guard let self else { return }
+                let chunk = fh.availableData
+                if chunk.isEmpty {
+                    fh.readabilityHandler = nil
+                    Task { @MainActor in onEOF() }
+                    return
+                }
+                let lines = self.lock.withLock { () -> [String] in
+                    self.buffer.append(chunk)
+                    var out: [String] = []
+                    while let nl = self.buffer.firstIndex(of: 0x0A) {
+                        var slice = self.buffer[self.buffer.startIndex..<nl]
+                        if slice.last == 0x0D { slice = slice.dropLast() }
+                        if let line = String(data: Data(slice), encoding: .utf8) {
+                            out.append(line)
+                        }
+                        self.buffer.removeSubrange(self.buffer.startIndex...nl)
+                    }
+                    return out
+                }
+                if !lines.isEmpty {
+                    Task { @MainActor in
+                        for line in lines { onLine(line) }
+                    }
+                }
+            }
+        }
+
+        func stop() {
+            handle.readabilityHandler = nil
+        }
+    }
+
     @MainActor private final class KokoroEngine {
         var onLoading: ((Bool) -> Void)?
 
         private var process: Process?
         private var stdin: FileHandle?
-        private var reader: Task<Void, Never>?
+        private var lineReader: LineReader?
         private var idleTask: Task<Void, Never>?
         private var ready = false
         private var readyWaiters: [CheckedContinuation<Void, Error>] = []
@@ -200,7 +241,7 @@ for line in sys.stdin:
 
         func shutdown() {
             idleTask?.cancel(); idleTask = nil
-            reader?.cancel(); reader = nil
+            lineReader?.stop(); lineReader = nil
             if let p = process, p.isRunning { p.terminate() }
             process = nil; stdin = nil; ready = false
             onLoading?(false)
@@ -246,15 +287,17 @@ for line in sys.stdin:
                 stdin = inPipe.fileHandleForWriting
                 ready = false
                 onLoading?(true)
-                reader = Task { [weak self] in
-                    do {
-                        for try await line in outPipe.fileHandleForReading.bytes.lines {
-                            guard let self, self.process === p else { return }
-                            self.handleLine(line)
-                        }
-                    } catch {}
-                    if let self, self.process === p { self.shutdown() }
-                }
+                lineReader = LineReader(
+                    handle: outPipe.fileHandleForReading,
+                    onLine: { [weak self] line in
+                        guard let self, self.process === p else { return }
+                        self.handleLine(line)
+                    },
+                    onEOF: { [weak self] in
+                        guard let self, self.process === p else { return }
+                        self.shutdown()
+                    }
+                )
             }
             let waitTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(45))

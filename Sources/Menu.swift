@@ -295,6 +295,12 @@ struct MenuPanel: View {
             }
             voiceSection("macOS voices", options: me.speaker.systemVoices)
             Note("Neural voices run locally on Apple Silicon via Kokoro-82M. For better macOS voices, download Premium voices like Zoe or Ava in System Settings › Accessibility › Read & Speak.")
+            Button("Download Apple Premium voices…") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility?SpokenContent") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .buttonStyle(.link).font(.system(size: 12)).padding(.horizontal, 4)
         } else {
             Note("Fen speaks replies and questions out loud locally using Kokoro-82M (MLX) or macOS voices. Audio never leaves this Mac.")
         }
