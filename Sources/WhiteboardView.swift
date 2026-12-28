@@ -29,7 +29,7 @@ final class WhiteboardPanel: NSPanel {
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         hidesOnDeactivate = false
-        becomesKeyOnlyIfNeeded = true
+        becomesKeyOnlyIfNeeded = false
         isMovableByWindowBackground = false
         minSize = NSSize(width: 560, height: 420)
         contentView = WhiteboardHostView(rootView: WhiteboardView(store: store, actions: actions))
@@ -188,7 +188,8 @@ struct WhiteboardView: View {
         .clipShape(panelShape)
         .overlay(panelShape.strokeBorder(.white.opacity(0.14), lineWidth: 1))
         .environment(\.colorScheme, .dark)
-        .onChange(of: state.title) {
+        .ignoresSafeArea()
+        .onChange(of: state.deckVersion) {
             userTransform = false
         }
         .onChange(of: state.stepCount) { _, newCount in
@@ -467,7 +468,7 @@ struct WhiteboardView: View {
         ZStack {
             // Layer 1: Groups
             ForEach(groupNodes) { group in
-                if let frame = layout.groupFrames[group.id], isValidRect(frame) {
+                if let frame = layout.groupFrames[group.id] ?? layout.nodeFrames[group.id], isValidRect(frame) {
                     let screenCenter = worldToScreen(
                         CGPoint(x: frame.midX, y: frame.midY),
                         scale: scale,
@@ -516,7 +517,7 @@ struct WhiteboardView: View {
 
             // Layer 3: Nodes
             ForEach(regularNodes) { node in
-                if let frame = layout.nodeFrames[node.id], isValidRect(frame) {
+                if let frame = layout.nodeFrames[node.id] ?? layout.groupFrames[node.id], isValidRect(frame) {
                     let screenCenter = worldToScreen(
                         CGPoint(x: frame.midX, y: frame.midY),
                         scale: scale,
@@ -1339,7 +1340,7 @@ private struct WhiteboardNodeView: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
+                .lineLimit(nil)
                 .minimumScaleFactor(0.85)
 
             if let subtitle = nonEmpty(node.subtitle) {
@@ -1347,7 +1348,7 @@ private struct WhiteboardNodeView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white.opacity(0.66))
                     .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                    .lineLimit(nil)
                     .minimumScaleFactor(0.85)
             }
         }
@@ -1374,23 +1375,23 @@ private struct WhiteboardNodeView: View {
     private var pillNode: some View {
         let shape = Capsule()
         return VStack(spacing: 2) {
-            HStack(spacing: 5) {
-                Text(node.label)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-
-                if let badge = nonEmpty(node.badge) {
-                    badgePill(badge)
-                }
+            if let badge = nonEmpty(node.badge) {
+                badgePill(badge)
             }
+
+            Text(node.label)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(nil)
+                .minimumScaleFactor(0.82)
 
             if let subtitle = nonEmpty(node.subtitle) {
                 Text(subtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(1)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(nil)
                     .minimumScaleFactor(0.82)
             }
         }
@@ -1443,7 +1444,7 @@ private struct WhiteboardNodeView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                        .lineLimit(2)
+                        .lineLimit(nil)
                         .minimumScaleFactor(0.75)
 
                     if let subtitle = nonEmpty(node.subtitle) {
@@ -1451,7 +1452,7 @@ private struct WhiteboardNodeView: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(.white.opacity(0.66))
                             .multilineTextAlignment(.center)
-                            .lineLimit(1)
+                            .lineLimit(nil)
                             .minimumScaleFactor(0.75)
                     }
                 }
@@ -1506,7 +1507,7 @@ private struct WhiteboardNodeView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                        .lineLimit(2)
+                        .lineLimit(nil)
                         .minimumScaleFactor(0.82)
 
                     if let subtitle = nonEmpty(node.subtitle) {
@@ -1514,7 +1515,7 @@ private struct WhiteboardNodeView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.66))
                             .multilineTextAlignment(.center)
-                            .lineLimit(2)
+                            .lineLimit(nil)
                             .minimumScaleFactor(0.82)
                     }
                 }
@@ -1595,7 +1596,7 @@ private struct WhiteboardNodeView: View {
                     Text(node.label)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.white)
-                        .lineLimit(2)
+                        .lineLimit(nil)
                         .minimumScaleFactor(0.85)
 
                     Spacer(minLength: 4)
@@ -1610,7 +1611,7 @@ private struct WhiteboardNodeView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(.white.opacity(0.72))
                         .multilineTextAlignment(.leading)
-                        .lineLimit(3)
+                        .lineLimit(nil)
                         .minimumScaleFactor(0.85)
                 }
             }

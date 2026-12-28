@@ -151,6 +151,7 @@ struct BoardRenderState: Equatable {
     var isSpeaking: Bool = false
     var isFinished: Bool = false
     var stepGeneration: Int = 0
+    var deckVersion: Int = 0
     var snapshot: BoardSnapshot = .empty
     var layout: BoardLayoutResult = .empty
     var visibleBounds: CGRect = .zero

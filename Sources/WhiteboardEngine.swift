@@ -44,6 +44,7 @@ enum WhiteboardEngine {
             for edge in try objects(step["add_edges"], "add_edges") { if let id = text(edge["id"], .max) { taken.insert(id) } }
         }
         var steps: [BoardStep] = [], nodeIDs = Set<String>(), edgeIDs = Set<String>(), ordinals: [[String]: Int] = [:]
+        var edgeEndpoints: [String: (String, String)] = [:], renamedEdges: [String: String] = [:]
         for (i, step) in raw.prefix(maxSteps).enumerated() {
             let place = "Step \(i + 1)"
             var out = BoardStep(title: text(step["title"], 120), say: text(step["say"], 600) ?? "")
@@ -59,6 +60,7 @@ enum WhiteboardEngine {
                     id: id, label: text(item["label"], 120), subtitle: text(item["subtitle"], 180), shape: choice(item["shape"]),
                     color: choice(item["color"]), badge: text(item["badge"], 32), code: codeText(item["code"])))
             }
+            var stepRemap: [String: String] = [:]
             for item in try objects(step["add_edges"], "add_edges") {
                 guard let from = text(item["from"], .max), let to = text(item["to"], .max) else {
                     throw Screen.Problem(message: "\(place): every edge needs both from and to.")
@@ -71,15 +73,30 @@ enum WhiteboardEngine {
                         id = "\(from)->\(to)#\(n)"
                     } while taken.contains(id)
                     taken.insert(id)
+                } else if let prev = edgeEndpoints[id], prev != (from, to) {
+                    let original = id
+                    var suffix = 2
+                    repeat {
+                        id = "\(original)#\(suffix)"
+                        suffix += 1
+                    } while taken.contains(id)
+                    taken.insert(id)
+                    renamedEdges[original] = id
+                    stepRemap[original] = id
                 }
                 guard edgeIDs.contains(id) || edgeIDs.count < maxEdges else { continue }
                 edgeIDs.insert(id)
+                edgeEndpoints[id] = (from, to)
+                taken.insert(id)
                 out.addEdges.append(BoardEdge(
                     id: id, from: from, to: to, label: text(item["label"], 120), style: choice(item["style"]) ?? .solid,
                     bidirectional: item["bidirectional"] as? Bool ?? false, color: choice(item["color"])))
             }
             out.removeNodes = strings(step["remove_nodes"])
-            out.highlight = strings(step["highlight"])
+            out.highlight = strings(step["highlight"]).map { h in
+                if nodeIDs.contains(h) { return h }
+                return stepRemap[h] ?? renamedEdges[h] ?? h
+            }
             steps.append(out)
         }
         addMissingGroups(&steps, &nodeIDs)
@@ -1002,6 +1019,12 @@ extension WhiteboardEngine {
         let ids = steps(twins).flatMap(\.addEdges).map(\.id)
         Guard.must(ids == ["a->b#0", "a->b#1", "b->a#0", "mine", "a->b#2", "a->b#3", "a->b#4"], "whiteboard edge names, got \(ids)")
         Guard.must(steps(twins) == steps(twins), "whiteboard reads the same call the same way")
+
+        let reused = steps(#"{"steps":[{"add_nodes":[{"id":"a","label":"A"},{"id":"b","label":"B"}],"add_edges":[{"id":"e1","from":"a","to":"b"}]},{"add_nodes":[{"id":"x","label":"X"},{"id":"y","label":"Y"}],"add_edges":[{"id":"e1","from":"x","to":"y"}],"highlight":["e1"]}]}"#)
+        let snap0 = snapshot(steps: reused, upTo: 0), snap1 = snapshot(steps: reused, upTo: 1)
+        Guard.must(snap0.edges.count == 1 && snap0.edges[0].id == "e1" && snap0.edges[0].from == "a" && snap0.edges[0].to == "b", "reused edge preserves step 1")
+        let xyEdge = snap1.edges.first { $0.from == "x" && $0.to == "y" }
+        Guard.must(snap1.edges.count == 2 && xyEdge != nil && xyEdge!.id != "e1" && snap1.highlightedEdgeIDs == [xyEdge!.id], "reused edge remaps id and highlight: \(snap1)")
 
         let long = String(repeating: "x", count: 2000)
         let many: [[String: Any]] = (0..<60).map { ["id": "n\($0)", "label": long, "subtitle": long, "badge": long, "code": long, "group": $0 == 0 ? "late" : "n1"] }

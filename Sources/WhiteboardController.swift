@@ -14,15 +14,22 @@ import SwiftUI
     @ObservationIgnored private var currentStep = 0
     @ObservationIgnored private var playbackToken = 0
     @ObservationIgnored private var playbackTask: Task<Void, Never>?
+    @ObservationIgnored private var holdingMic = false
 
     @ObservationIgnored var speak: @MainActor (String) async -> Void = { _ in }
     @ObservationIgnored var stopSpeech: @MainActor () -> Void = {}
     @ObservationIgnored var isVoiceEnabled: @MainActor () -> Bool = { false }
     @ObservationIgnored var accentColor: @MainActor () -> Color = { Color(0xF08C3E) }
     @ObservationIgnored var anchorPoint: @MainActor () -> CGPoint = { .zero }
+    @ObservationIgnored var onPlaybackChange: @MainActor (Bool) -> Void = { _ in }
+    @ObservationIgnored var onMicHold: @MainActor (Bool) -> Void = { _ in }
 
     var activeTitle: String? { isOpen ? deck?.title : nil }
     var visibleNodeIDs: [String] { isOpen ? store.state.snapshot.nodes.map(\.id) : [] }
+    var deckNodeSummaries: [String] {
+        guard isOpen, let deck else { return [] }
+        return WhiteboardEngine.unionGraph(steps: deck.steps).nodes.map { "\($0.id) (\($0.label))" }
+    }
 
     // MARK: - Commands
 
@@ -36,7 +43,7 @@ import SwiftUI
             show(from: 0)
             return "Whiteboard opened: “\(new.title)” (\(new.steps.count) steps; nodes: \(ids)). Narration has started — reply very briefly without repeating the steps."
         case .append(let title, let layout, let more):
-            guard var grown = deck else {
+            guard isOpen, var grown = deck else {
                 return execute(.open(BoardDeck(title: title ?? "Whiteboard", layout: layout ?? .auto, steps: more)))
             }
             cancelPlayback()
@@ -83,19 +90,47 @@ import SwiftUI
         isOpen = false
     }
 
-    /// Made-up edge names (`from->to#N`) start again with every command, so appended ones move past those already taken.
+    /// Keeps appended edge IDs from colliding with or overwriting earlier steps, and remaps matching highlights.
     private static func distinct(_ more: [BoardStep], after old: [BoardStep]) -> [BoardStep] {
-        var used = Set(old.flatMap { $0.addEdges.map(\.id) })
+        var used = Set<String>()
+        var endpoints: [String: (String, String)] = [:]
+        var knownNodes = Set(old.flatMap { $0.addNodes.map(\.id) })
+        for step in old {
+            for edge in step.addEdges {
+                used.insert(edge.id)
+                endpoints[edge.id] = (edge.from, edge.to)
+            }
+        }
+        for step in more {
+            for node in step.addNodes { knownNodes.insert(node.id) }
+        }
+        var renamed: [String: String] = [:]
         return more.map { step in
             var step = step
+            var stepRemap: [String: String] = [:]
             step.addEdges = step.addEdges.map { edge in
-                let stem = "\(edge.from)->\(edge.to)#"
-                var id = edge.id
-                if used.contains(id), id.hasPrefix(stem), var n = Int(id.dropFirst(stem.count)) {
-                    repeat { n += 1; id = stem + String(n) } while used.contains(id)
+                let original = edge.id
+                var id = original
+                if used.contains(id) {
+                    let stem = "\(edge.from)->\(edge.to)#"
+                    if id.hasPrefix(stem), var n = Int(id.dropFirst(stem.count)) {
+                        repeat { n += 1; id = stem + String(n) } while used.contains(id)
+                    } else if let prev = endpoints[id], prev != (edge.from, edge.to) {
+                        var suffix = 2
+                        repeat { id = "\(original)#\(suffix)"; suffix += 1 } while used.contains(id)
+                    }
+                }
+                if id != original {
+                    renamed[original] = id
+                    stepRemap[original] = id
                 }
                 used.insert(id)
+                endpoints[id] = (edge.from, edge.to)
                 return BoardEdge(id: id, from: edge.from, to: edge.to, label: edge.label, style: edge.style, bidirectional: edge.bidirectional, color: edge.color)
+            }
+            step.highlight = step.highlight.map { h in
+                if knownNodes.contains(h) { return h }
+                return stepRemap[h] ?? renamed[h] ?? h
             }
             return step
         }
@@ -120,13 +155,19 @@ import SwiftUI
     }
     func pause() { cancelPlayback() }
     func togglePlay() { isPlaying ? pause() : play() }
-    func next() { jump(to: currentStep + 1) }
-    func previous() { jump(to: currentStep - 1) }
-    /// Carries on narrating if it was, or had finished; a paused board only turns the page.
-    func jump(to index: Int) {
+    func next(autoplay: Bool = false) {
+        guard let deck, currentStep + 1 < deck.steps.count else { return }
+        jump(to: currentStep + 1, autoplay: autoplay)
+    }
+    func previous(autoplay: Bool = false) {
+        guard currentStep > 0 else { return }
+        jump(to: currentStep - 1, autoplay: autoplay)
+    }
+    /// Carries on narrating if requested, playing, or finished; a paused board only turns the page.
+    func jump(to index: Int, autoplay: Bool = false) {
         guard let deck, !deck.steps.isEmpty else { return }
         let target = min(max(index, 0), deck.steps.count - 1)
-        if isPlaying || store.state.isFinished { return startPlayback(from: target) }
+        if autoplay || isPlaying || store.state.isFinished { return startPlayback(from: target) }
         cancelPlayback()
         currentStep = target
         renderStep(target, playing: false, speaking: false, finished: false, bumpGeneration: true)
@@ -138,14 +179,23 @@ import SwiftUI
 
     // MARK: - Playback
 
+    private func setPlaybackActive(_ active: Bool) {
+        isPlaying = active
+        if active != holdingMic {
+            holdingMic = active
+            onMicHold(active)
+        }
+        onPlaybackChange(active)
+    }
+
     private func cancelPlayback() {
         playbackToken += 1
         playbackTask?.cancel()
         playbackTask = nil
-        isPlaying = false
         store.state.isPlaying = false
         store.state.isSpeaking = false
         stopSpeech()
+        setPlaybackActive(false)
     }
 
     private func renderStep(_ index: Int, playing: Bool, speaking: Bool, finished: Bool, bumpGeneration: Bool) {
@@ -160,6 +210,7 @@ import SwiftUI
         state.isPlaying = playing
         state.isSpeaking = speaking
         state.isFinished = finished
+        state.deckVersion = sessionVersion
         if bumpGeneration { state.stepGeneration += 1 }
         state.snapshot = snapshot
         state.layout = fullLayout
@@ -171,7 +222,7 @@ import SwiftUI
     /// Puts a step up at once, so controls pressed in quick succession always count from the right place.
     private func present(_ index: Int) {
         currentStep = index
-        isPlaying = true
+        setPlaybackActive(true)
         renderStep(index, playing: true, speaking: false, finished: false, bumpGeneration: true)
     }
 
@@ -208,10 +259,10 @@ import SwiftUI
             i += 1
         }
         guard current else { return }
-        isPlaying = false
         store.state.isPlaying = false
         store.state.isSpeaking = false
         store.state.isFinished = true
         playbackTask = nil
+        setPlaybackActive(false)
     }
 }

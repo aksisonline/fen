@@ -917,7 +917,7 @@ extension Guard {
         let color: [String: Any] = ["type": "string", "enum": BoardColor.allCases.map(\.rawValue)]
         let shape: [String: Any] = ["type": "string", "enum": NodeShape.allCases.map(\.rawValue)]
         let look: [String: [String: Any]] = ["id": text, "label": text, "subtitle": text, "shape": shape, "color": color,
-                                              "badge": ["type": "string", "description": "A tiny tag, such as O(1) or new"], "code": ["type": "string", "description": "A few lines of code, for the code shape"]]
+                                              "badge": ["type": "string", "description": "A tiny tag, such as O(1) or new"], "code": ["type": "string", "description": "Concise code snippet (up to ~12 lines) for the code shape"]]
         let node = look.merging(["group": ["type": "string", "description": "id of the group node it sits inside"],
                                  "row": ["type": "integer", "description": "For the grid layout"], "col": whole]) { old, _ in old }
         let edge: [String: [String: Any]] = ["id": text, "from": text, "to": text, "label": text,
@@ -987,7 +987,7 @@ extension Guard {
     func whereabouts() async -> String {
         var board = ""
         if let whiteboard, whiteboard.isOpen {
-            let ids = whiteboard.visibleNodeIDs
+            let ids = whiteboard.deckNodeSummaries
             board = ". Whiteboard open: “\(whiteboard.activeTitle ?? "Whiteboard")” (nodes: \(ids.prefix(25).joined(separator: ", "))\(ids.count > 25 ? ", …" : ""))"
         }
         guard let app = front, (try? pick(nil)) != nil else { return "The app in front is private" + board }
