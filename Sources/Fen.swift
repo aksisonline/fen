@@ -1014,10 +1014,11 @@ struct Claude {
         If something only the user knows is missing, get as far as you can, then ask with ask_user and carry on with the answer.
         You can draw on their screen. When seeing is clearer than reading, such as where something is, how something works, or how things stand, draw it instead of describing it, \
         and if they want to learn, show them rather than doing it for them. What's in a picture has no item numbers, so look with picture before drawing on it.
-        When they ask you to explain, teach, compare, walk through or diagram a concept, architecture, algorithm or workflow, use whiteboard: 3 to 6 paced steps \
-        that build the diagram up gradually, each with a say in plain spoken English, shapes box, pill, diamond, cylinder, group, code or callout, and highlight to \
-        spotlight what you're talking about. It narrates by itself, so afterwards reply with one very short sentence and don't repeat the narration. \
-        For a follow-up while the whiteboard is open, use its append action.
+        When they ask you to explain, teach, illustrate, visualize, animate, compare or show how something works, use explain: 3 to 6 paced steps drawn \
+        right on the open 1000 × 620 stage, each with a say in plain spoken English. Make it expressive: 2D illustrations, curves (axes with a path), movement \
+        (animate and motion), or a 3D model they can turn (scene3d, with labelled arrows pointing to "scene.part"). It narrates by itself, so afterwards \
+        reply with one tiny plain sentence and don't repeat the narration. For a follow-up while an explanation is open, use its append action. \
+        Keep draw for highlighting or pointing at things inside an app window.
         When something is going to change, wait for it and carry on by yourself; don't ask the user to report back. Never use sleep: give a click, key press or look a wait, or watch.
         If what you need isn't in view, look for it the way a person would before giving up: search, a button for something new, menus, scrolling. \
         Read what a thing is called before clicking it, and go back if it was the wrong one. Be sure who or what you're acting on.
@@ -1189,7 +1190,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
 
     struct Question { let text: String, choices: [String], answer: (String?) -> Void; var heard = "" }
 
-    var look = Look.load() { didSet { if look != oldValue { look.save(); whiteboard.refreshAccent() } } }
+    var look = Look.load() { didSet { if look != oldValue { look.save(); stage.refreshAccent() } } }
     private(set) var phase = Phase.rest
     private(set) var listening = false      // the microphone is on
     private(set) var caption = ""
@@ -1248,7 +1249,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     @ObservationIgnored private var micResumeTask: Task<Void, Never>?
     private let screen = Screen()
     let guide = Guide()
-    let whiteboard = WhiteboardController()
+    let stage = StageController()
     let brains = Connections()
     private var memory = Memory()
     private(set) var front: NSRunningApplication?   // the app the user is in, never Fen itself
@@ -1257,13 +1258,13 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     private var lastEscape = Date.distantPast
 
     init() {
-        whiteboard.speak = { [weak self] text in guard let self else { return }; await self.speakOutLoud(text) }
-        whiteboard.stopSpeech = { [weak self] in self?.speaker.stop() }
-        whiteboard.isVoiceEnabled = { [weak self] in self?.speaker.on ?? false }
-        whiteboard.accentColor = { [weak self] in self?.look.color ?? Color(0xF08C3E) }
-        whiteboard.anchorPoint = { [weak self] in self?.guide.dot ?? .zero }
-        whiteboard.onMicHold = { [weak self] hold in self?.setMicHold(hold) }
-        whiteboard.onPlaybackChange = { [weak self] _ in self?.syncEscapeWatch() }
+        stage.speak = { [weak self] text in guard let self else { return }; await self.speakOutLoud(text) }
+        stage.stopSpeech = { [weak self] in self?.speaker.stop() }
+        stage.isVoiceEnabled = { [weak self] in self?.speaker.on ?? false }
+        stage.accentColor = { [weak self] in self?.look.color ?? Color(0xF08C3E) }
+        stage.anchorPoint = { [weak self] in self?.guide.dot ?? .zero }
+        stage.onMicHold = { [weak self] hold in self?.setMicHold(hold) }
+        stage.onPlaybackChange = { [weak self] _ in self?.syncEscapeWatch() }
         brains.onChange = { [weak self] in self?.forget() }
         brains.say = { [weak self] in guard let self, !busy else { return }; flash($0) }
         guide.onFeel = { [weak self] in self?.watch(Guide.here()) }
@@ -1346,7 +1347,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         guide.touch(m)
         guard phase == .rest, !guide.carried else { return }
         let dx = m.x - guide.dot.x, dy = m.y - guide.dot.y, far = hypot(dx, dy), near = far < 40
-        let button = !guide.marks.isEmpty || whiteboard.isOpen
+        let button = !guide.marks.isEmpty || stage.isOpen
         let stay = hovering && button && Guide.keepsHover(m, dot: guide.dot, bubble: guide.bubbleRect)
         if near || stay {
             linger?.cancel(); linger = nil
@@ -1363,7 +1364,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
                     guard !Task.isCancelled, phase == .rest, !guide.carried else { return }
                     let now = Guide.here()
                     guide.touch(now)
-                    let stillButton = !guide.marks.isEmpty || whiteboard.isOpen
+                    let stillButton = !guide.marks.isEmpty || stage.isOpen
                     if !stillButton || !Guide.keepsHover(now, dot: guide.dot, bubble: guide.bubbleRect) { hovering = false }
                 }
             }
@@ -1374,7 +1375,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     }
     func clearDrawings() {
         guide.wipe()
-        if !whiteboard.isOpen {
+        if !stage.isOpen {
             linger?.cancel(); linger = nil
             hovering = false
         }
@@ -1408,7 +1409,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     /// Show a message long enough to read, then go back to listening or resting.
     private func flash(_ text: String, upset: Bool = false, speak: Bool = true) {
         self.upset = upset
-        whiteboard.pause()
+        stage.pause()
         speaker.stop()
         show(.reply, text)
         job = Task {
@@ -1427,13 +1428,13 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         }
     }
     func toggle() {
-        if phase == .question, !listening { whiteboard.pause(); speaker.stop(); return openMicrophone() } // to answer it
+        if phase == .question, !listening { stage.pause(); speaker.stop(); return openMicrophone() } // to answer it
         listening || busy ? end() : begin()
     }
     func begin() {
         guard !listening else { return }
         speaker.stop()
-        whiteboard.pause()
+        stage.pause()
         job?.cancel()
         show(.listening)
         openMicrophone()
@@ -1451,7 +1452,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         if listening || busy { Sound.rest.play() }
         micResumeTask?.cancel(); micResumeTask = nil
         speaker.stop()
-        whiteboard.pause()
+        stage.pause()
         voice.stop()
         listening = false
         Claude.cool()
@@ -1462,7 +1463,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     private func cancelJob() {
         next = nil
         speaker.stop()
-        whiteboard.pause() // or it would just go on to the next step
+        stage.pause() // or it would just go on to the next step
         job?.cancel()
         pending?.answer(false)
         asked?.answer(nil)
@@ -1474,7 +1475,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     private func stayAwake() {
         idle?.cancel()
         idle = Task {
-            repeat { try? await Task.sleep(for: .seconds(120)) } while (busy || whiteboard.isPlaying) && !Task.isCancelled
+            repeat { try? await Task.sleep(for: .seconds(120)) } while (busy || stage.isPlaying) && !Task.isCancelled
             if !Task.isCancelled { end() }
         }
     }
@@ -1496,15 +1497,18 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         }
         if phase == .question { asked?.answer(text); return }
         if !busy, !guide.marks.isEmpty, ["clear", "clear it", "clear that", "clear the screen", "clear the drawings", "hide that", "remove that", "remove the drawings", "got it"].contains(word) { guide.wipe(); return show(.listening) }
-        if !busy, whiteboard.isOpen {
+        if !busy, stage.isOpen {
             switch word {
-            case "next", "next step": whiteboard.next(autoplay: true); return show(.listening)
-            case "back", "previous", "previous step", "go back": whiteboard.previous(autoplay: true); return show(.listening)
-            case "pause", "hold on", "wait": whiteboard.pause(); return show(.listening)
-            case "resume", "play", "continue", "keep going": whiteboard.play(); return show(.listening)
-            case "replay", "start over", "from the beginning": whiteboard.replay(); return show(.listening)
-            case "clear whiteboard", "clear the whiteboard": whiteboard.clear(); return show(.listening)
-            case "close whiteboard", "close the whiteboard", "hide whiteboard", "close board": whiteboard.close(); return show(.listening)
+            case "next", "next step": stage.next(autoplay: true); return show(.listening)
+            case "back", "previous", "previous step", "go back": stage.previous(autoplay: true); return show(.listening)
+            case "pause", "hold on", "wait": stage.pause(); return show(.listening)
+            case "resume", "play", "continue", "keep going": stage.play(); return show(.listening)
+            case "replay", "start over", "from the beginning": stage.replay(); return show(.listening)
+            case "dim", "dim screen", "dim backdrop": if !stage.store.state.dimBackdrop { stage.toggleDim() }; return show(.listening)
+            case "undim", "brighten", "clear backdrop", "no dim": if stage.store.state.dimBackdrop { stage.toggleDim() }; return show(.listening)
+            case "toggle backdrop", "toggle dim": stage.toggleDim(); return show(.listening)
+            case "clear explanation", "clear visual", "clear stage", "clear whiteboard": stage.clear(); return show(.listening)
+            case "close explanation", "close visual", "close stage", "close whiteboard", "close board", "hide visual": stage.close(); return show(.listening)
             default: break
             }
         }
@@ -1514,21 +1518,21 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     }
     func ask(_ text: String) {
         speaker.stop()
-        whiteboard.pause() // it stays open, for questions about it
+        stage.pause() // it stays open, for questions about it
         if busy { cancelJob() } else { job?.cancel() }
         if let opened = Shortcut.run(text) { stopWatchingEscape(); Sound.done.play(); return flash(opened) }
         freshen()
         lastUsed = .now
         show(.working, "Thinking")
         watchEscape()
-        let boardVersion = whiteboard.sessionVersion
+        let stageVersion = stage.sessionVersion
         job = Task {
             defer { if !Task.isCancelled { guide.park() } }
             defer { if !Task.isCancelled { syncEscapeWatch() } }
             var answer: String, ending = Sound.done
             do {
                 let hands = Hands(screen: screen, front: front, hiddenApps: { self.hiddenApps }, guide: guide, step: { self.show(.working, $0) }, approve: { await self.approve($0, $1) },
-                                  question: { await self.question($0, $1) }, whiteboard: whiteboard)
+                                  question: { await self.question($0, $1) }, stage: stage)
                 guard let model = brains.model else { throw Claude.Failure(message: "Choose a model in my menu first") }
                 if brains.provider == .claude {
                     answer = try await Claude(name: look.displayName, model: model, session: session, onSession: { self.session = $0 },
@@ -1548,8 +1552,8 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
             if listening { stayAwake() }
             if let next { self.next = nil; phase = .rest; return ask(next) }
             if listening { warmUp() } // for what comes next
-            // The whiteboard is the answer, and it's talking: a caption would only cut it off.
-            if ending == .done, whiteboard.sessionVersion != boardVersion, whiteboard.isOpen {
+            // The explanation is the answer, and it's talking: a caption would only cut it off.
+            if ending == .done, stage.sessionVersion != stageVersion, stage.isOpen {
                 if tour == .go { tour = nil }
                 return show(listening ? .listening : .rest)
             }
@@ -1558,7 +1562,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         }
     }
     private func syncEscapeWatch() {
-        if busy || whiteboard.isPlaying { watchEscape() } else { stopWatchingEscape() }
+        if busy || stage.isPlaying { watchEscape() } else { stopWatchingEscape() }
     }
     /// Esc twice stops it from any app. Keys are watched while working or narrating.
     private func watchEscape() {
@@ -1567,7 +1571,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
             guard let self, e.keyCode == 53 else { return }
             if Date.now.timeIntervalSince(lastEscape) < 0.7 {
                 if busy { cancelJob(); flash("Stopped", speak: false) }
-                else if whiteboard.isPlaying { whiteboard.pause() }
+                else if stage.isPlaying { stage.pause() }
                 else if speaker.speaking { speaker.stop() }
             }
             lastEscape = .now
@@ -1577,7 +1581,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     private func stopWatchingEscape() { escapes.compactMap { $0 }.forEach(NSEvent.removeMonitor); escapes = [] }
 
     private func approve(_ title: String, _ detail: String) async -> Bool {
-        whiteboard.pause()
+        stage.pause()
         let yes = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
             pending = Ask(title: title, detail: detail) { [weak self] yes in
                 guard let self, pending != nil else { return } // answered once
@@ -1592,7 +1596,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     }
     /// Waits for an answer: clicked, typed or said.
     private func question(_ text: String, _ choices: [String]) async -> String? {
-        whiteboard.pause()
+        stage.pause()
         let said = await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
             asked = Question(text: text, choices: choices) { [weak self] said in
                 guard let self, asked != nil else { return } // answered once
@@ -2004,12 +2008,12 @@ struct Bubble: View {
             HStack(spacing: 7) {
                 Text("Talk").font(.system(size: 12.5, weight: .medium))
                 Text(me.keys.rawValue).font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.55))
-                if !me.guide.marks.isEmpty || me.whiteboard.isOpen {
+                if !me.guide.marks.isEmpty || me.stage.isOpen {
                     HStack(spacing: 5) {
                         if !me.guide.marks.isEmpty { pill("Clear drawings") { me.clearDrawings() } }
-                        if me.whiteboard.isOpen {
-                            pill("Close board") {
-                                me.whiteboard.close()
+                        if me.stage.isOpen {
+                            pill("Close visual") {
+                                me.stage.close()
                                 if me.guide.marks.isEmpty { me.hovering = false }
                             }
                         }
@@ -2196,7 +2200,7 @@ final class BodyHost: NSHostingView<DotBody> {
         if (try? p.run()) != nil { NSApp.terminate(nil) }
         return false
     }
-    func applicationWillTerminate(_: Notification) { me.end(); me.whiteboard.close(); me.speaker.shutdown(); me.brains.chatgpt.stop() }
+    func applicationWillTerminate(_: Notification) { me.end(); me.stage.close(); me.speaker.shutdown(); me.brains.chatgpt.stop() }
 
     private func float(_ view: NSView) -> NSPanel {
         let p = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -2210,7 +2214,7 @@ final class BodyHost: NSHostingView<DotBody> {
         p.contentView = view
         return p
     }
-    @objc private func place() { me.guide.recheck(); show() }
+    @objc private func place() { me.guide.recheck(); me.stage.recheck(); show() }
     /// Hidden Fens still turn up when called.
     private func show() { for w in windows { if me.shown || me.phase != .rest || me.tour != nil || me.news != nil { w.orderFrontRegardless() } else { w.orderOut(nil) } } }
     private func hover() { me.watch(Guide.here()) }
@@ -2247,7 +2251,7 @@ final class BodyHost: NSHostingView<DotBody> {
             Tidy.check()
             Speaker.check()
             Guard.check()
-            WhiteboardEngine.check()
+            StageEngine.check()
             exit(0)
         }
         signal(SIGPIPE, SIG_IGN) // a helper program that quits early must not take Fen down with it

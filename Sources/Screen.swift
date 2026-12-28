@@ -913,15 +913,15 @@ extension Guard {
     private let guide: Guide
     private let approve: (String, String) async -> Bool
     private let question: (String, [String]) async -> String?
-    private let whiteboard: WhiteboardController?
+    private let stage: StageController?
     private var current: NSRunningApplication?
     private var askedForPictures = false
     private var watched: Set<pid_t> = []    // apps the user has had in view during this request
     private var typed: [(item: Screen.Item, words: String)] = []
 
     init(screen: Screen, front: NSRunningApplication?, hiddenApps: @escaping () -> Set<String>, guide: Guide, step: @escaping (String) -> Void, approve: @escaping (String, String) async -> Bool,
-         question: @escaping (String, [String]) async -> String? = { _, _ in nil }, whiteboard: WhiteboardController? = nil) {
-        self.question = question; self.whiteboard = whiteboard
+         question: @escaping (String, [String]) async -> String? = { _, _ in nil }, stage: StageController? = nil) {
+        self.question = question; self.stage = stage
         self.screen = screen; self.front = front; self.hiddenApps = hiddenApps; self.guide = guide; self.step = step; self.approve = approve
     }
 
@@ -932,25 +932,57 @@ extension Guard {
         let n: [String: Any] = ["type": "integer", "description": "Item number from the latest look"]
         let lasting: [String: Any] = ["type": "boolean", "description": "true if this sends something to someone, spends money, deletes, or can't be undone"]
         let wait: [String: Any] = ["type": "number", "description": "When a page has to load or something has to finish first: how many seconds to allow, up to 60. Comes back as soon as the window has changed and settled, so allow plenty. Use this, never sleep"]
-        // The whiteboard's nodes and edges.
-        func list(_ about: String, _ props: [String: [String: Any]], _ required: [String]) -> [String: Any] {
+        // What goes on the explanation stage.
+        func list(_ about: String, _ props: [String: [String: Any]], _ required: [String] = []) -> [String: Any] {
             ["type": "array", "description": about, "items": ["type": "object", "properties": props, "required": required] as [String: Any]]
         }
-        let text: [String: Any] = ["type": "string"], whole: [String: Any] = ["type": "integer"]
+        func one(_ about: String, of values: [String]) -> [String: Any] { ["type": "string", "enum": values, "description": about] }
+        func numbers(_ about: String) -> [String: Any] { ["type": "array", "items": ["type": "number"], "description": about] }
+        let text: [String: Any] = ["type": "string"], number: [String: Any] = ["type": "number"], flag: [String: Any] = ["type": "boolean"]
         let names: [String: Any] = ["type": "array", "items": text]
-        let color: [String: Any] = ["type": "string", "enum": BoardColor.allCases.map(\.rawValue)]
-        let shape: [String: Any] = ["type": "string", "enum": NodeShape.allCases.map(\.rawValue)]
-        let look: [String: [String: Any]] = ["id": text, "label": text, "subtitle": text, "shape": shape, "color": color,
-                                              "badge": ["type": "string", "description": "A tiny tag, such as O(1) or new"], "code": ["type": "string", "description": "Concise code snippet (up to ~12 lines) for the code shape"]]
-        let node = look.merging(["group": ["type": "string", "description": "id of the group node it sits inside"],
-                                 "row": ["type": "integer", "description": "For the grid layout"], "col": whole]) { old, _ in old }
-        let edge: [String: [String: Any]] = ["id": text, "from": text, "to": text, "label": text,
-                                              "style": ["type": "string", "enum": EdgeStyle.allCases.map(\.rawValue)], "bidirectional": ["type": "boolean"], "color": color]
+        let at = numbers("[x, y]"), place = numbers("[x, y, z]")
+        let color = one("accent if left out", of: StageColor.allCases.map(\.rawValue))
+        let points: [String: Any] = ["type": "array", "items": ["type": "array", "items": number], "description": "For path and polygon: [x, y] pairs, absolute on the 1000 × 620 stage, not relative to x/y"]
+        let motion: [String: Any] = ["type": "object", "description": "Keeps the item moving", "properties": [
+            "type": one("", of: ["none", "spin", "orbit", "pulse", "bob", "along"]),
+            "speed": ["type": "number", "description": "spin, orbit: degrees a second. pulse, bob: times a second. along: share of the path a second, such as 0.25"],
+            "center": at, "around_id": ["type": "string", "description": "orbit: the item to go round"], "radius": number, "phase": number,
+            "amount": ["type": "number", "description": "pulse: how much, such as 0.12"], "amplitude": number,
+            "path_id": ["type": "string", "description": "along: the path to travel"], "loop": flag] as [String: Any]]
+        let part: [String: [String: Any]] = [
+            "id": text, "shape": one("", of: Stage3DShape.allCases.map(\.rawValue)), "position": place, "rotation": numbers("Degrees [x, y, z]"), "scale": numbers("[x, y, z]"),
+            "size": numbers("box, pyramid, plane: [width, height, depth]"), "radius": number, "height": number, "pipe_radius": number,
+            "from": place, "to": place, "color": color, "opacity": number, "metallic": number, "roughness": number, "glow": flag,
+            "texture": one("", of: Stage3DTexture.allCases.map(\.rawValue)), "spin": numbers("Turns on its own: degrees a second [x, y, z]"),
+            "orbit": ["type": "object", "properties": ["center": place, "radius": number, "speed": number, "tilt": number] as [String: Any]]]
+        let item: [String: [String: Any]] = [
+            "id": ["type": "string", "description": "Give one to anything you'll point at, animate, remove or add to later"],
+            "kind": one("", of: StageItemKind.allCases.map(\.rawValue)),
+            "x": ["type": "number", "description": "Center, 0 to 1000"], "y": ["type": "number", "description": "Center, 0 to 620, downwards"],
+            "width": number, "height": number, "radius": number, "rotation": number, "scale": number, "opacity": number, "color": color,
+            "fill_opacity": number, "stroke_width": number, "corner_radius": number, "dashed": flag, "glow": flag, "z_index": number,
+            "text": text, "subtitle": text, "label_size": one("", of: StageLabelSize.allCases.map(\.rawValue)), "pill": flag,
+            "symbol": ["type": "string", "description": "SF Symbol name"], "points": points, "smooth": flag, "closed": flag,
+            "from": at, "to": at, "from_id": ["type": "string", "description": "arrow: starts at this item or \"scene.part\""],
+            "to_id": ["type": "string", "description": "arrow: ends at this item or \"scene.part\""],
+            "anchor_id": ["type": "string", "description": "label: stays by this item or \"scene.part\""], "offset": at,
+            "curve": ["type": "number", "description": "arrow bend, -1 to 1"], "bidirectional": flag, "flow": ["type": "boolean", "description": "Moving dashes"],
+            "x_label": text, "y_label": text, "show_grid": flag, "axes_origin": one("", of: StageAxesOrigin.allCases.map(\.rawValue)), "motion": motion,
+            "camera_angles": numbers("scene3d: degrees [pitch, yaw]"), "camera_distance": number, "auto_spin": ["type": "number", "description": "scene3d: degrees a second, 0 to hold still"],
+            "parts": list("scene3d: its solids, in scene units about [0, 0, 0] with y up, a few units across", part, ["id", "shape"])]
+        let change: [String: [String: Any]] = [
+            "target": ["type": "string", "description": "An item id, or \"scene.part\""], "duration": number,
+            "x": number, "y": number, "dx": number, "dy": number, "width": number, "height": number, "scale": number, "opacity": number,
+            "rotation": ["type": "number", "description": "Degrees. On a part, about the upright axis"], "rotation3d": numbers("part: degrees [x, y, z]"), "scale3d": numbers("part: [x, y, z]"), "color": color, "text": text, "subtitle": text, "points": points, "motion": motion, "glow": flag,
+            "position": place, "spin": numbers("part: degrees a second [x, y, z]"),
+            "camera_angles": numbers("scene: degrees [pitch, yaw]"), "camera_distance": number, "auto_spin": number]
         let steps = list("In the order they're shown and narrated. Each one builds on those before it", [
             "title": text, "say": ["type": "string", "description": "What's said aloud during this step: plain spoken English, a sentence or two"],
-            "add_nodes": list("New things to draw", node, ["id", "label"]), "add_edges": list("Arrows between node ids", edge, ["from", "to"]),
-            "update_nodes": list("Change nodes already there", look, ["id"]), "remove_nodes": names,
-            "highlight": ["type": "array", "items": text, "description": "ids of the nodes or edges to spotlight"]], [])
+            "add": list("New things to draw", item, ["kind"]),
+            "add_parts": list("New parts for a scene3d already there", part.merging(["scene_id": text]) { old, _ in old }, ["scene_id", "shape"]),
+            "animate": list("Smooth changes to what's there", change, ["target"]),
+            "remove": ["type": "array", "items": text, "description": "Item ids or \"scene.part\""],
+            "highlight": names.merging(["description": "Item ids or \"scene.part\" to spotlight while this is said"]) { old, _ in old }])
         return [
             tool("look", "See the window the user is looking at, as text with numbered items you can use. Short text comes with its place, as across,down from the top left: use it to work out rows and columns. Set picture to true only when the words aren't enough: images, charts, layout, or an app that describes little.",
                  ["app": ["type": "string", "description": "Another running app to look at instead"], "all": ["type": "boolean", "description": "Read long text in full, for summarizing or searching a page"],
@@ -965,9 +997,9 @@ extension Guard {
             tool("scroll", "Scroll the window or an item, about a page at a time. For something far down a long list, use times, up to 10, or better, the page's own search.", ["direction": ["type": "string", "enum": ["up", "down"]], "item": n, "times": ["type": "integer"]], ["direction"]),
             tool("ask_user", "Ask the user one short question on screen and wait for the answer. For what only they know, or when two things fit equally well. Not for permission, for what you can find out yourself, or to check in while something is going on.",
                  ["question": ["type": "string"], "choices": ["type": "array", "items": ["type": "string"], "description": "Up to four likely answers, if there are any. They can always say something else"]], ["question"]),
-            tool("whiteboard", "Explain with a diagram in Fen's own window, built up step by step and narrated aloud. For teaching, comparing and walking through concepts, architectures, algorithms and workflows. open starts a new board, append adds steps to the one that's open, clear erases it, close hides it. Narration runs by itself after the call returns.",
-                 ["action": ["type": "string", "enum": ["open", "append", "clear", "close"], "description": "open if left out"], "title": ["type": "string"],
-                  "layout": ["type": "string", "enum": BoardLayoutMode.allCases.map(\.rawValue), "description": "auto unless there's a reason: left to right, top to bottom, or a grid"], "steps": steps]),
+            tool("explain", "Illustrate and narrate on an open 1000 × 620 stage over the user's screen: 2D shapes, curves, arrows, labels, symbols, motion, and draggable 3D models (scene3d). Coordinates are stage units, (500, 310) is the middle, and an item's x and y are its center; points are absolute. Arrows and labels that name \"scene.part\" pin to that 3D part and follow it as it turns. Give explicit ids to anything you refer to, animate or append to. open starts afresh, append adds steps to what's there, clear erases it, close hides it. Narration runs by itself after the call returns.",
+                 ["action": ["type": "string", "enum": ["open", "append", "clear", "close"], "description": "open if left out"], "title": text,
+                  "dim_backdrop": ["type": "boolean", "description": "Dim the screen behind. true if left out"], "steps": steps]),
             tool("draw", "Draw on the user's screen, for whatever is clearer seen than said. Put any of the pieces together. Draws over the window you last looked at and moves with it, or on the bare screen if you haven't looked at one. Every call replaces what was drawn before, so send the whole set each time; an empty list clears it. It stays after you finish. Keep it light: one piece for each thing, with its words on it.",
                  ["pieces": ["type": "array", "items": ["type": "object", "properties": [
                     "kind": ["type": "string", "enum": Mark.Kind.allCases.map(\.rawValue), "description": "words: text at a place. box, circle: around something. arrow: points at something, or follows points. line: joins points, for paths, underlines, crossing out or shapes. card: a panel of rows with text as its title"],
@@ -1010,9 +1042,9 @@ extension Guard {
     /// Where the user is, so a request can carry on from there.
     func whereabouts() async -> String {
         var board = ""
-        if let whiteboard, whiteboard.isOpen {
-            let ids = whiteboard.deckNodeSummaries
-            board = ". Whiteboard open: “\(whiteboard.activeTitle ?? "Whiteboard")” (nodes: \(ids.prefix(25).joined(separator: ", "))\(ids.count > 25 ? ", …" : ""))"
+        if let stage, stage.isOpen {
+            let ids = stage.deckItemSummaries
+            board = ". Explanation open: “\(stage.activeTitle ?? "Explanation")” (items: \(ids.prefix(25).joined(separator: ", "))\(ids.count > 25 ? ", …" : ""))"
         }
         guard let app = front, (try? pick(nil)) != nil else { return "The app in front is private" + board }
         guard AXIsProcessTrusted() else { return "In front: \(name(app)). Screen access is off: the user can turn it on in Fen's menu, under See and use apps" + board }
@@ -1036,17 +1068,17 @@ extension Guard {
             try Task.checkCancellation()
             return say(said.map { "The user answered: “\($0)”" } ?? "No answer. Stop here, and say what you still need to know.")
         }
-        if tool == "whiteboard" { // its own window, so it needs no permission
-            let command = try WhiteboardEngine.parse(args)
-            guard let whiteboard else { throw Screen.Problem(message: "Whiteboard isn’t available.") }
+        if tool == "explain" { // its own windows, so it needs no permission
+            let command = try StageEngine.parse(args)
+            guard let stage else { throw Screen.Problem(message: "Explanation stage isn’t available.") }
             try Task.checkCancellation() // stopped: don't start talking now
             switch command {
-            case .open: step("Drawing whiteboard")
-            case .append: step("Updating whiteboard")
-            case .clear: step("Clearing whiteboard")
-            case .close: step("Closing whiteboard")
+            case .open: step("Illustrating")
+            case .append: step("Updating illustration")
+            case .clear: step("Clearing illustration")
+            case .close: step("Closing illustration")
             }
-            return say(whiteboard.execute(command))
+            return say(stage.execute(command))
         }
         if tool == "watch", let path = args["folder"] as? String {
             guard (Guard.allowAll ? Guard.safePath(path) : Guard.plain(path)) else { throw Screen.Problem(message: "That folder is off limits.") }
