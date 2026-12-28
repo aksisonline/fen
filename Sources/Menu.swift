@@ -266,6 +266,7 @@ struct MenuPanel: View {
                         .buttonStyle(.plain)
                     }
                     Spacer(minLength: 4)
+                    if me.speaker.loading { ProgressView().controlSize(.small) }
                     Button("Test") {
                         Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName). How can I help?") }
                     }
@@ -273,35 +274,58 @@ struct MenuPanel: View {
                 }
                 .padding(.horizontal, 10).frame(height: 44)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Voice").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 4)
-                Card {
-                    ForEach(Array(me.speaker.available.enumerated()), id: \.element.id) { i, option in
-                        if i > 0 { Line(inset: 12) }
-                        let on = me.speaker.selected?.id == option.id
-                        Button {
-                            me.speaker.voiceID = option.id
-                            Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName).") }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(option.label).font(.system(size: 13, weight: on ? .medium : .regular)).lineLimit(1)
-                                if option.isSiri {
-                                    Text("Siri").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6).frame(height: 17)
-                                        .background(.primary.opacity(0.07), in: .capsule)
-                                }
-                                Spacer(minLength: 8)
-                                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(me.look.color).opacity(on ? 1 : 0)
+            if me.speaker.kokoroInstalled {
+                voiceSection("Neural voices (Kokoro)", options: Speaker.kokoroVoices)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Neural voice (Kokoro)").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 4)
+                    Card {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Install Kokoro-82M").font(.system(size: 13, weight: .medium))
+                                Text("Natural offline voices via MLX").font(.system(size: 11.5)).foregroundStyle(.secondary)
                             }
-                            .padding(.horizontal, 12).frame(height: 36).background(.primary.opacity(on ? 0.045 : 0)).contentShape(.rect)
+                            Spacer(minLength: 8)
+                            Button("Install…") { Speaker.installKokoro() }.controlSize(.small)
                         }
-                        .buttonStyle(Hover()).accessibilityAddTraits(on ? .isSelected : [])
+                        .padding(.horizontal, 12).frame(height: 46)
                     }
+                    Note("Downloads Kokoro-82M (~170 MB) via uv + MLX. Runs 100% locally on Apple Silicon.")
                 }
             }
-            Note("Uses Apple’s on-device voices. Download more Siri voices in System Settings › Accessibility › Read & Speak.")
+            voiceSection("macOS voices", options: me.speaker.systemVoices)
+            Note("Neural voices run locally on Apple Silicon via Kokoro-82M. For better macOS voices, download Premium voices like Zoe or Ava in System Settings › Accessibility › Read & Speak.")
         } else {
-            Note("Fen speaks replies and questions out loud using Apple’s on-device Siri voices. Audio never leaves this Mac.")
+            Note("Fen speaks replies and questions out loud locally using Kokoro-82M (MLX) or macOS voices. Audio never leaves this Mac.")
+        }
+    }
+
+    private func voiceSection(_ heading: String, options: [Speaker.Option]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(heading).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 4)
+            Card {
+                ForEach(Array(options.enumerated()), id: \.element.id) { i, option in
+                    if i > 0 { Line(inset: 12) }
+                    let on = me.speaker.selected?.id == option.id
+                    Button {
+                        me.speaker.voiceID = option.id
+                        Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName).") }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(option.label).font(.system(size: 13, weight: on ? .medium : .regular)).lineLimit(1)
+                            if let badge = option.badge {
+                                Text(badge).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6).frame(height: 17)
+                                    .background(.primary.opacity(0.07), in: .capsule)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(me.look.color).opacity(on ? 1 : 0)
+                        }
+                        .padding(.horizontal, 12).frame(height: 36).background(.primary.opacity(on ? 0.045 : 0)).contentShape(.rect)
+                    }
+                    .buttonStyle(Hover()).accessibilityAddTraits(on ? .isSelected : [])
+                }
+            }
         }
     }
 

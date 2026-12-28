@@ -1576,6 +1576,7 @@ struct Dot: View {
     var sad = false             // the reply is bad news
     var speaking = false
     var speechBeat = 0
+    var speechLevel = 0.0
     var hobby: Hobby?
     @State private var pose = Pose()
     @State private var blink = false
@@ -1615,8 +1616,13 @@ struct Dot: View {
             .contentShape(.rect)
             .modifier(Poke(on: pokable && alive && phase == .rest) { pokes += 1 })
             .accessibilityHidden(true)
+            .onChange(of: speechLevel) {
+                guard speaking, !calm, speechLevel > 0 else { return }
+                beatTask?.cancel()
+                withAnimation(.easeOut(duration: 0.06)) { pose.talk = min(1, speechLevel * 1.15) }
+            }
             .onChange(of: speechBeat) {
-                guard speaking, !calm else { return }
+                guard speaking, !calm, speechLevel == 0 else { return }
                 beatTask?.cancel()
                 withAnimation(.easeOut(duration: 0.07)) { pose.talk = .random(in: 0.35...0.8) }
                 beatTask = Task {
@@ -2122,7 +2128,7 @@ final class BodyHost: NSHostingView<DotBody> {
         if (try? p.run()) != nil { NSApp.terminate(nil) }
         return false
     }
-    func applicationWillTerminate(_: Notification) { me.end(); me.brains.chatgpt.stop() }
+    func applicationWillTerminate(_: Notification) { me.end(); me.speaker.shutdown(); me.brains.chatgpt.stop() }
 
     private func float(_ view: NSView) -> NSPanel {
         let p = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
