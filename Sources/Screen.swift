@@ -913,14 +913,15 @@ extension Guard {
     private let guide: Guide
     private let approve: (String, String) async -> Bool
     private let question: (String, [String]) async -> String?
+    private let whiteboard: WhiteboardController?
     private var current: NSRunningApplication?
     private var askedForPictures = false
     private var watched: Set<pid_t> = []    // apps the user has had in view during this request
     private var typed: [(item: Screen.Item, words: String)] = []
 
     init(screen: Screen, front: NSRunningApplication?, hiddenApps: @escaping () -> Set<String>, guide: Guide, step: @escaping (String) -> Void, approve: @escaping (String, String) async -> Bool,
-         question: @escaping (String, [String]) async -> String? = { _, _ in nil }) {
-        self.question = question
+         question: @escaping (String, [String]) async -> String? = { _, _ in nil }, whiteboard: WhiteboardController? = nil) {
+        self.question = question; self.whiteboard = whiteboard
         self.screen = screen; self.front = front; self.hiddenApps = hiddenApps; self.guide = guide; self.step = step; self.approve = approve
     }
 
@@ -931,6 +932,25 @@ extension Guard {
         let n: [String: Any] = ["type": "integer", "description": "Item number from the latest look"]
         let lasting: [String: Any] = ["type": "boolean", "description": "true if this sends something to someone, spends money, deletes, or can't be undone"]
         let wait: [String: Any] = ["type": "number", "description": "When a page has to load or something has to finish first: how many seconds to allow, up to 60. Comes back as soon as the window has changed and settled, so allow plenty. Use this, never sleep"]
+        // The whiteboard's nodes and edges.
+        func list(_ about: String, _ props: [String: [String: Any]], _ required: [String]) -> [String: Any] {
+            ["type": "array", "description": about, "items": ["type": "object", "properties": props, "required": required] as [String: Any]]
+        }
+        let text: [String: Any] = ["type": "string"], whole: [String: Any] = ["type": "integer"]
+        let names: [String: Any] = ["type": "array", "items": text]
+        let color: [String: Any] = ["type": "string", "enum": BoardColor.allCases.map(\.rawValue)]
+        let shape: [String: Any] = ["type": "string", "enum": NodeShape.allCases.map(\.rawValue)]
+        let look: [String: [String: Any]] = ["id": text, "label": text, "subtitle": text, "shape": shape, "color": color,
+                                              "badge": ["type": "string", "description": "A tiny tag, such as O(1) or new"], "code": ["type": "string", "description": "Concise code snippet (up to ~12 lines) for the code shape"]]
+        let node = look.merging(["group": ["type": "string", "description": "id of the group node it sits inside"],
+                                 "row": ["type": "integer", "description": "For the grid layout"], "col": whole]) { old, _ in old }
+        let edge: [String: [String: Any]] = ["id": text, "from": text, "to": text, "label": text,
+                                              "style": ["type": "string", "enum": EdgeStyle.allCases.map(\.rawValue)], "bidirectional": ["type": "boolean"], "color": color]
+        let steps = list("In the order they're shown and narrated. Each one builds on those before it", [
+            "title": text, "say": ["type": "string", "description": "What's said aloud during this step: plain spoken English, a sentence or two"],
+            "add_nodes": list("New things to draw", node, ["id", "label"]), "add_edges": list("Arrows between node ids", edge, ["from", "to"]),
+            "update_nodes": list("Change nodes already there", look, ["id"]), "remove_nodes": names,
+            "highlight": ["type": "array", "items": text, "description": "ids of the nodes or edges to spotlight"]], [])
         return [
             tool("look", "See the window the user is looking at, as text with numbered items you can use. Short text comes with its place, as across,down from the top left: use it to work out rows and columns. Set picture to true only when the words aren't enough: images, charts, layout, or an app that describes little.",
                  ["app": ["type": "string", "description": "Another running app to look at instead"], "all": ["type": "boolean", "description": "Read long text in full, for summarizing or searching a page"],
@@ -945,6 +965,9 @@ extension Guard {
             tool("scroll", "Scroll the window or an item, about a page at a time. For something far down a long list, use times, up to 10, or better, the page's own search.", ["direction": ["type": "string", "enum": ["up", "down"]], "item": n, "times": ["type": "integer"]], ["direction"]),
             tool("ask_user", "Ask the user one short question on screen and wait for the answer. For what only they know, or when two things fit equally well. Not for permission, for what you can find out yourself, or to check in while something is going on.",
                  ["question": ["type": "string"], "choices": ["type": "array", "items": ["type": "string"], "description": "Up to four likely answers, if there are any. They can always say something else"]], ["question"]),
+            tool("whiteboard", "Explain with a diagram in Fen's own window, built up step by step and narrated aloud. For teaching, comparing and walking through concepts, architectures, algorithms and workflows. open starts a new board, append adds steps to the one that's open, clear erases it, close hides it. Narration runs by itself after the call returns.",
+                 ["action": ["type": "string", "enum": ["open", "append", "clear", "close"], "description": "open if left out"], "title": ["type": "string"],
+                  "layout": ["type": "string", "enum": BoardLayoutMode.allCases.map(\.rawValue), "description": "auto unless there's a reason: left to right, top to bottom, or a grid"], "steps": steps]),
             tool("draw", "Draw on the user's screen, for whatever is clearer seen than said. Put any of the pieces together. Draws over the window you last looked at and moves with it, or on the bare screen if you haven't looked at one. Every call replaces what was drawn before, so send the whole set each time; an empty list clears it. It stays after you finish. Keep it light: one piece for each thing, with its words on it.",
                  ["pieces": ["type": "array", "items": ["type": "object", "properties": [
                     "kind": ["type": "string", "enum": Mark.Kind.allCases.map(\.rawValue), "description": "words: text at a place. box, circle: around something. arrow: points at something, or follows points. line: joins points, for paths, underlines, crossing out or shapes. card: a panel of rows with text as its title"],
@@ -986,10 +1009,15 @@ extension Guard {
 
     /// Where the user is, so a request can carry on from there.
     func whereabouts() async -> String {
-        guard let app = front, (try? pick(nil)) != nil else { return "The app in front is private" }
-        guard AXIsProcessTrusted() else { return "In front: \(name(app)). Screen access is off: the user can turn it on in Fen's menu, under See and use apps" }
+        var board = ""
+        if let whiteboard, whiteboard.isOpen {
+            let ids = whiteboard.deckNodeSummaries
+            board = ". Whiteboard open: “\(whiteboard.activeTitle ?? "Whiteboard")” (nodes: \(ids.prefix(25).joined(separator: ", "))\(ids.count > 25 ? ", …" : ""))"
+        }
+        guard let app = front, (try? pick(nil)) != nil else { return "The app in front is private" + board }
+        guard AXIsProcessTrusted() else { return "In front: \(name(app)). Screen access is off: the user can turn it on in Fen's menu, under See and use apps" + board }
         let title = await screen.title(app.processIdentifier)
-        return "In front: \(name(app))" + (title.isEmpty ? "" : ", showing “\(title.prefix(120))”") + ". Screen access is on" + (guide.marks.isEmpty ? "" : ". What you drew before is still on the screen")
+        return "In front: \(name(app))" + (title.isEmpty ? "" : ", showing “\(title.prefix(120))”") + ". Screen access is on" + (guide.marks.isEmpty ? "" : ". What you drew before is still on the screen") + board
     }
 
     func call(_ tool: String, _ args: [String: Any]) async -> [String: Any] {
@@ -1007,6 +1035,18 @@ extension Guard {
             let said = await question(String(q.prefix(240)), (args["choices"] as? [String] ?? []).filter { !$0.isEmpty }.prefix(4).map { String($0.prefix(60)) })
             try Task.checkCancellation()
             return say(said.map { "The user answered: “\($0)”" } ?? "No answer. Stop here, and say what you still need to know.")
+        }
+        if tool == "whiteboard" { // its own window, so it needs no permission
+            let command = try WhiteboardEngine.parse(args)
+            guard let whiteboard else { throw Screen.Problem(message: "Whiteboard isn’t available.") }
+            try Task.checkCancellation() // stopped: don't start talking now
+            switch command {
+            case .open: step("Drawing whiteboard")
+            case .append: step("Updating whiteboard")
+            case .clear: step("Clearing whiteboard")
+            case .close: step("Closing whiteboard")
+            }
+            return say(whiteboard.execute(command))
         }
         if tool == "watch", let path = args["folder"] as? String {
             guard (Guard.allowAll ? Guard.safePath(path) : Guard.plain(path)) else { throw Screen.Problem(message: "That folder is off limits.") }

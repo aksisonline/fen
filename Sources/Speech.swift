@@ -408,6 +408,7 @@ for line in sys.stdin:
     @ObservationIgnored private var activeSynth: (id: ObjectIdentifier, done: CheckedContinuation<Void, Never>, guardTask: Task<Void, Never>)?
     @ObservationIgnored private var activePlayer: (id: ObjectIdentifier, player: AVAudioPlayer, url: URL, done: CheckedContinuation<Void, Never>, meterTask: Task<Void, Never>, guardTask: Task<Void, Never>)?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var speechGeneration = 0
 
     init() {
         on = UserDefaults.standard.object(forKey: "speak") as? Bool ?? true
@@ -473,9 +474,7 @@ for line in sys.stdin:
         current.done.resume()
     }
 
-    func stop() {
-        previewTask?.cancel()
-        previewTask = nil
+    private func stopActiveAudio() {
         if let current = activePlayer {
             finishPlayer(current)
         }
@@ -493,16 +492,24 @@ for line in sys.stdin:
         }
     }
 
+    func stop() {
+        speechGeneration += 1
+        previewTask?.cancel()
+        previewTask = nil
+        stopActiveAudio()
+    }
+
     func say(_ text: String) async {
         let clean = Self.spoken(text)
         guard on, !clean.isEmpty, !Task.isCancelled else { return }
         stop()
+        let gen = speechGeneration
         let choice = selected
         if choice.engine == .kokoro, kokoroInstalled {
             let rawVoice = String(choice.id.dropFirst("kokoro:".count))
             do {
                 let url = try await kokoro.synthesize(text: clean, voice: rawVoice, speed: pace.kokoroSpeed)
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, gen == speechGeneration else {
                     try? FileManager.default.removeItem(at: url)
                     return
                 }
@@ -514,7 +521,7 @@ for line in sys.stdin:
                 NSLog("Fen: Kokoro TTS failed (%@), falling back to macOS voice", "\(error)")
             }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, gen == speechGeneration else { return }
         await saySystem(clean)
     }
 
@@ -529,6 +536,7 @@ for line in sys.stdin:
         let id = ObjectIdentifier(player)
         await withTaskCancellationHandler {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                stopActiveAudio()
                 speaking = true
                 let meterTask = Task { @MainActor [weak self, weak player] in
                     var prev = 0.0
@@ -567,6 +575,7 @@ for line in sys.stdin:
         let id = ObjectIdentifier(utterance)
         await withTaskCancellationHandler {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                stopActiveAudio()
                 speaking = true
                 let timeout = max(15, Double(clean.count) / 4)
                 let guardTask = Task { @MainActor [weak self] in
