@@ -18,6 +18,8 @@ import SwiftUI
     private(set) var sessionVersion = 0      // goes up whenever there's something new on the stage
     @ObservationIgnored private var deckVersion = 0          // only for a new deck, so appending keeps what's drawn
     @ObservationIgnored private var currentStep = 0
+    @ObservationIgnored private var lastRenderedStep: Int? = nil
+    @ObservationIgnored private var motionStarts: [String: Date] = [:]
     @ObservationIgnored private var playbackToken = 0
     @ObservationIgnored private var playbackTask: Task<Void, Never>?
     @ObservationIgnored private var holdingMic = false
@@ -45,8 +47,11 @@ import SwiftUI
         case .open(let new):
             cancelPlayback()
             tearDown3D()
+            lastRenderedStep = nil
+            motionStarts = [:]
             deck = new
             store.state.dimBackdrop = new.dimBackdrop
+            store.state.dismissed3DHints = []
             sessionVersion += 1
             deckVersion = sessionVersion
             targetScreen = resolveScreen(near: anchorPoint())
@@ -67,6 +72,8 @@ import SwiftUI
         case .clear:
             cancelPlayback()
             tearDown3D()
+            lastRenderedStep = nil
+            motionStarts = [:]
             deck = nil
             currentStep = 0
             store.state = StageRenderState(accent: accentColor())
@@ -75,6 +82,8 @@ import SwiftUI
         case .close:
             cancelPlayback()
             tearDown3D()
+            lastRenderedStep = nil
+            motionStarts = [:]
             hide()
             return "Closed the explanation."
         }
@@ -94,8 +103,8 @@ import SwiftUI
 
     // MARK: - Appending
 
-    /// The made-up names (`item_s0_0`, `part_0`) start over with every call, so appended ones are
-    /// renamed where they would overwrite something earlier. References from then on follow them.
+    /// Made-up names (`item_s0_0`, `part_0`) restart with each call, so colliding definitions are renamed
+    /// without redirecting references (`from`/`to`/`anchor`/`animate`/`highlight`/`remove`), which still mean the earlier item.
     static func distinct(_ more: [StageStep], after old: [StageStep]) -> [StageStep] {
         func madeUp(_ id: String, _ pattern: String) -> Bool { id.range(of: pattern, options: .regularExpression) != nil }
         var usedItems = Set<String>(), usedParts: [String: Set<String>] = [:]
@@ -106,7 +115,6 @@ import SwiftUI
             }
             for addition in step.addParts { usedParts[addition.sceneID, default: []].insert(addition.part.id) }
         }
-        // A new name mustn't land on one that's still to come, either.
         var taken = usedItems, takenParts = Set(usedParts.values.joined())
         for step in more {
             taken.formUnion(step.add.map(\.id))
@@ -114,58 +122,29 @@ import SwiftUI
             takenParts.formUnion(step.addParts.map(\.part.id))
         }
 
-        var items: [String: String] = [:], parts: [String: [String: String]] = [:]     // old name → new, parts by scene
-        func item(_ id: String) -> String { items[id] ?? id }
-        func ref(_ name: String) -> String {
-            if let new = items[name] { return new }
-            guard let dot = name.firstIndex(of: ".") else { return name }
-            let scene = item(String(name[..<dot])), part = String(name[name.index(after: dot)...])
-            return "\(scene).\(parts[scene]?[part] ?? part)"
-        }
-        func moved(_ motion: StageMotion) -> StageMotion {
-            switch motion {
-            case .orbit(let center, let around, let radius, let speed, let phase):
-                .orbit(center: center, aroundID: around.map(ref), radius: radius, speed: speed, phase: phase)
-            case .along(let path, let speed, let loop): .along(pathID: ref(path), speed: speed, loop: loop)
-            default: motion
-            }
-        }
-
         return more.map { step in
             var step = step
-            for added in step.add where usedItems.contains(added.id) && madeUp(added.id, #"^item_s\d+_\d+(_\d+)?$"#) {
+            var sameStepScenes: [String: String] = [:]
+            step.add = step.add.map { added in
+                guard usedItems.contains(added.id), madeUp(added.id, #"^item_s\d+_\d+(_\d+)?$"#) else { return added }
                 var n = 2
                 while taken.contains("\(added.id)_\(n)") { n += 1 }
-                items[added.id] = "\(added.id)_\(n)"
-                taken.insert("\(added.id)_\(n)")
+                let renamed = "\(added.id)_\(n)"
+                taken.insert(renamed)
+                sameStepScenes[added.id] = renamed
+                return added.renamed(renamed)
             }
-            // Parts first, so that anything else in this step can follow them.
             step.addParts = step.addParts.map { addition in
-                let scene = item(addition.sceneID), original = addition.part.id
-                var id = original
+                let scene = sameStepScenes[addition.sceneID] ?? addition.sceneID
+                var id = addition.part.id
                 if usedParts[scene]?.contains(id) == true, madeUp(id, #"^part_\d+$"#) {
                     var n = 0
                     while takenParts.contains("part_\(n)") { n += 1 }
                     id = "part_\(n)"
-                    parts[scene, default: [:]][original] = id
                     takenParts.insert(id)
                 }
                 return Stage3DPartAddition(sceneID: scene, part: addition.part.renamed(id))
             }
-            step.add = step.add.map { old in
-                var new = old.renamed(item(old.id))
-                new.fromID = old.fromID.map(ref)
-                new.toID = old.toID.map(ref)
-                new.anchorID = old.anchorID.map(ref)
-                new.motion = moved(old.motion)
-                return new
-            }
-            step.animate = step.animate.map { old in
-                var new = old.retargeted(ref(old.target))
-                new.motion = old.motion.map(moved)
-                return new
-            }
-            step.highlight = step.highlight.map(ref)
             return step
         }
     }
@@ -236,9 +215,20 @@ import SwiftUI
 
     /// With something else in the spotlight, `__dim__` matches no part, so the whole scene steps back.
     static func spotlight(for id: String, in snapshot: StageSnapshot) -> Set<String> {
-        if let parts = snapshot.highlighted3DParts[id], !parts.isEmpty { return parts }
+        var lit = snapshot.highlighted3DParts[id] ?? []
+        var wholeSceneLit = snapshot.highlightedItemIDs.contains(id)
+        for item in snapshot.items where item.kind == .arrow && snapshot.highlightedItemIDs.contains(item.id) {
+            for ref in [item.fromID, item.toID].compactMap({ $0 }) {
+                if ref == id {
+                    wholeSceneLit = true
+                } else if ref.hasPrefix("\(id).") {
+                    lit.insert(String(ref.dropFirst(id.count + 1)))
+                }
+            }
+        }
+        if !lit.isEmpty { return lit }
         let elsewhere = !snapshot.highlightedItemIDs.isEmpty || !snapshot.highlighted3DParts.isEmpty
-        return elsewhere && !snapshot.highlightedItemIDs.contains(id) ? ["__dim__"] : []
+        return elsewhere && !wholeSceneLit ? ["__dim__"] : []
     }
 
     /// One panel for each 3D scene in the picture, and none for those that have gone.
@@ -259,6 +249,7 @@ import SwiftUI
                 store.projections = all
             }
             if panels3D[id] == nil {
+                controller.onUserDrag = { [weak self] in self?.store.state.dismissed3DHints.insert(id) }
                 panels3D[id] = controller
                 needsRaise = true
             }
@@ -318,7 +309,11 @@ import SwiftUI
         currentStep = target
         renderStep(target, playing: false, speaking: false, finished: false, bumpGeneration: true)
     }
-    func replay() { startPlayback(from: 0) }
+    func replay() {
+        lastRenderedStep = nil
+        motionStarts = [:]
+        startPlayback(from: 0)
+    }
     func toggleDim() {
         store.state.dimBackdrop.toggle()
         deck?.dimBackdrop = store.state.dimBackdrop      // later steps keep the user's choice
@@ -356,6 +351,18 @@ import SwiftUI
         guard let deck, deck.steps.indices.contains(index) else { return }
         let step = deck.steps[index], snapshot = StageEngine.snapshot(steps: deck.steps, upTo: index)
         let screen = currentScreen()
+        let prevItems = Dictionary(uniqueKeysWithValues: store.state.snapshot.items.map { ($0.id, $0) })
+        let now = Date.now
+        if bumpGeneration, let prevStep = lastRenderedStep, index < prevStep {
+            motionStarts = [:]
+        }
+        let presentIDs = Set(snapshot.items.map(\.id))
+        motionStarts = motionStarts.filter { presentIDs.contains($0.key) }
+        for item in snapshot.items {
+            if motionStarts[item.id] == nil || snapshot.newItemIDs.contains(item.id) || prevItems[item.id]?.motion != item.motion {
+                motionStarts[item.id] = now
+            }
+        }
         var state = store.state
         state.title = deck.title
         state.stepIndex = index
@@ -367,12 +374,24 @@ import SwiftUI
         state.isFinished = finished
         state.dimBackdrop = deck.dimBackdrop
         state.deckVersion = deckVersion
-        if bumpGeneration { state.stepGeneration += 1 }
+        state.motionStarts = motionStarts
+        if bumpGeneration {
+            state.stepGeneration += 1
+            if lastRenderedStep != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                state.previousItems = prevItems
+                state.transitionStart = now
+                state.transitionDuration = snapshot.animationDuration
+            } else {
+                state.previousItems = [:]
+                state.transitionDuration = 0
+            }
+        }
         state.snapshot = snapshot
         if let screen { state.transform = StageTransform.fit(screenFrame: screen.frame, visibleFrame: screen.visibleFrame) }
         state.accent = accentColor()
         state.has3DScenes = snapshot.items.contains { $0.kind == .scene3d }
         store.state = state
+        lastRenderedStep = index
         guard let screen else { return }
         ensurePanels(on: screen)
         sync3D(snapshot, transform: state.transform, on: screen)

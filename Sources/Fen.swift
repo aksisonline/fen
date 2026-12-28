@@ -1507,8 +1507,8 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
             case "dim", "dim screen", "dim backdrop": if !stage.store.state.dimBackdrop { stage.toggleDim() }; return show(.listening)
             case "undim", "brighten", "clear backdrop", "no dim": if stage.store.state.dimBackdrop { stage.toggleDim() }; return show(.listening)
             case "toggle backdrop", "toggle dim": stage.toggleDim(); return show(.listening)
-            case "clear explanation", "clear visual", "clear stage", "clear whiteboard": stage.clear(); return show(.listening)
-            case "close explanation", "close visual", "close stage", "close whiteboard", "close board", "hide visual": stage.close(); return show(.listening)
+            case "clear explanation", "clear the explanation", "clear visual", "clear the visual", "clear stage", "clear the stage", "clear whiteboard", "clear the whiteboard": stage.clear(); return show(.listening)
+            case "close explanation", "close the explanation", "close visual", "close the visual", "close stage", "close the stage", "close whiteboard", "close the whiteboard", "close board", "hide visual", "hide the visual", "hide whiteboard", "hide explanation", "hide the explanation": stage.close(); return show(.listening)
             default: break
             }
         }

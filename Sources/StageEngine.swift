@@ -130,11 +130,16 @@ enum StageEngine {
         item.smooth = flag(d["smooth"]) ?? true
         item.closed = flag(d["closed"]) ?? (kind == .polygon)
 
-        // Place and size. A path or polygon that doesn't say where it is sits in the middle of its points.
+        // Place and size. For paths and polygons with points, the points' bounds center wins so shifts stay exact.
         let at = read(d, "at", "position", "pos", as: point)
         let middle = kind == .path || kind == .polygon ? boundingCenter(item.points) : nil
-        if let x = number(d["x"]) ?? (at ?? middle).map({ Double($0.x) }) { item.x = x }
-        if let y = number(d["y"]) ?? (at ?? middle).map({ Double($0.y) }) { item.y = y }
+        if let middle {
+            item.x = Double(middle.x)
+            item.y = Double(middle.y)
+        } else {
+            if let x = number(d["x"]) ?? at.map({ Double($0.x) }) { item.x = x }
+            if let y = number(d["y"]) ?? at.map({ Double($0.y) }) { item.y = y }
+        }
         let across = read(d, "radius", "r", as: length).map { $0 * 2 }
         if let width = read(d, "width", "w", as: length) ?? across { item.width = width }
         if let height = read(d, "height", "h", as: length) ?? across { item.height = height }
@@ -260,8 +265,9 @@ enum StageEngine {
         a.y = number(d["y"]) ?? at.map { Double($0.y) }
         a.dx = number(d["dx"])
         a.dy = number(d["dy"])
-        a.width = read(d, "width", "w", as: length)
-        a.height = read(d, "height", "h", as: length)
+        let across = read(d, "radius", "r", as: length).map { $0 * 2 }
+        a.width = read(d, "width", "w", as: length) ?? across
+        a.height = read(d, "height", "h", as: length) ?? across
         a.opacity = unit(d["opacity"])
         a.color = choice(d["color"])
         a.text = read(d, "text", "label", as: { text($0, 300) })
@@ -543,7 +549,13 @@ enum StageEngine {
         if let v = a.color { item.color = v }
         if let v = a.text { item.text = v }
         if let v = a.subtitle { item.subtitle = v }
-        if let v = a.points { item.points = v }
+        if let v = a.points {
+            item.points = v
+            if a.x == nil && a.y == nil && a.dx == nil && a.dy == nil, let middle = boundingCenter(v) {
+                item.x = Double(middle.x)
+                item.y = Double(middle.y)
+            }
+        }
         if let v = a.motion { item.motion = v }
         if let v = a.glow { item.glow = v }
     }
@@ -568,9 +580,15 @@ enum StageEngine {
             return scenes.contains(ref) || split(ref).map { scenes.contains($0.scene) } == true
         }
         switch item.kind {
-        case .arrow: return refs3D(item.fromID) || refs3D(item.toID)
-        case .label: return refs3D(item.anchorID)
-        default: return false
+        case .arrow:
+            return refs3D(item.fromID) || refs3D(item.toID)
+        case .label:
+            if refs3D(item.anchorID) { return true }
+            guard let anchorID = item.anchorID,
+                  let arrow = items.first(where: { $0.id == anchorID && $0.kind == .arrow }) else { return false }
+            return refs3D(arrow.fromID) || refs3D(arrow.toID)
+        default:
+            return false
         }
     }
 }
@@ -687,8 +705,8 @@ extension StageEngine {
         let curve = item(["kind": "curve", "points": [[100, 100], [200, 300], ["x": 300, "y": 200]]], "a curve")
         Guard.must(curve.points == [CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 300), CGPoint(x: 300, y: 200)], "stage: both ways to write a point")
         Guard.must(curve.x == 200 && curve.y == 200 && curve.smooth && !curve.closed, "stage: a path should sit in the middle of its points")
-        let poly = item(["kind": "poly", "x": 5, "smooth": false, "points": [[0, 0], [10, 0], [10, 40]]], "a polygon")
-        Guard.must(poly.closed && !poly.smooth && poly.x == 5 && poly.y == 20, "stage: polygon defaults")
+        let poly = item(["kind": "poly", "x": 999, "smooth": false, "points": [[0, 0], [10, 0], [10, 40]]], "a polygon")
+        Guard.must(poly.closed && !poly.smooth && poly.x == 5 && poly.y == 20, "stage: polygon points center wins over explicit x")
         let line = item(["kind": "line", "from": [0, 0], "to": [100, 50]], "a line")
         Guard.must(line.points == [.zero, CGPoint(x: 100, y: 50)] && line.x == 50 && line.y == 25, "stage: a line can be given by its ends")
 
@@ -776,7 +794,8 @@ extension StageEngine {
              "color": "red", "text": "T", "subtitle": "S", "points": [[1, 1], [2, 2]], "motion": {"type": "none"}, "glow": true},
             {"target": "earth.core", "duration": 0, "position": [1, 2, 3], "rotation": [0, 90, 0], "scale": 2, "spin": 60, "color": "nope"},
             {"target": "earth", "camera_angles": [5, 6], "camera_distance": 7, "auto_spin": 8, "rotation3d": [1, 1, 1], "scale3d": 3},
-            {"target": "b", "rot": 30, "at": [9, 8]}
+            {"target": "b", "rot": 30, "at": [9, 8]},
+            {"target": "c", "radius": 45}
         ]}]
         """, "animations")
         let step = all[0], a = step.animate
@@ -792,6 +811,20 @@ extension StageEngine {
             target: "earth", rotation3D: .one, scale3D: StageVec3(x: 3, y: 3, z: 3),
             cameraAngles: [5, 6], cameraDistance: 7, autoSpin: 8), "stage: camera animation, got \(a[2])")
         Guard.must(a[3] == StageAnimation(target: "b", x: 9, y: 8, rotation: 30), "stage: short names in an animation, got \(a[3])")
+        Guard.must(a[4].width == 90 && a[4].height == 90, "stage: animate radius sets width and height")
+
+        let repoint = steps("""
+        [{"add": [{"id": "p", "kind": "path", "points": [[0, 0], [100, 0]]},
+                  {"id": "earth", "kind": "scene3d", "parts": [{"id": "core"}]},
+                  {"id": "ar3", "kind": "arrow", "from": [0, 0], "to": "earth.core"},
+                  {"id": "lb3", "kind": "label", "text": "Core", "anchor_id": "ar3"}]},
+         {"animate": [{"target": "p", "points": [[200, 100], [400, 300]]}]}]
+        """, "repoint and transitive 3D label")
+        let snapPts = snapshot(steps: repoint, upTo: 1)
+        let movedPath = snapPts.items.first { $0.id == "p" }!
+        let arrowLabel = snapPts.items.first { $0.id == "lb3" }!
+        Guard.must(movedPath.x == 300 && movedPath.y == 200, "stage: animate.points updates bounds center")
+        Guard.must(is3DAttached(arrowLabel, in: snapPts.items), "stage: label anchored to 3D arrow is 3D attached")
     }
 
     private static func checkBadNumbers() {

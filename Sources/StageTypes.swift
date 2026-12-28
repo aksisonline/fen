@@ -302,6 +302,11 @@ struct StageRenderState: Equatable {
     var dimBackdrop: Bool = true
     var stepGeneration: Int = 0
     var deckVersion: Int = 0
+    var previousItems: [String: StageItem] = [:]
+    var transitionStart: Date = .distantPast
+    var transitionDuration: Double = 0
+    var motionStarts: [String: Date] = [:]
+    var dismissed3DHints: Set<String> = []
     var snapshot: StageSnapshot = .empty
     var transform: StageTransform = .identity
     var accent: Color = Color(0xF08C3E)

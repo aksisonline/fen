@@ -332,6 +332,8 @@ private final class Stage3DRenderProxy: NSObject, SCNSceneRendererDelegate, @unc
 
     private var emitted: [String: Stage3DAnchorPoint] = [:]
     private var settleTask: Task<Void, Never>?
+    private var frameAnimTask: Task<Void, Never>?
+    var onUserDrag: (@MainActor () -> Void)?
 
     init(sceneID: String, onProjections: @escaping @MainActor ([String: Stage3DAnchorPoint]) -> Void = { _ in }) {
         self.sceneID = sceneID
@@ -408,26 +410,62 @@ private final class Stage3DRenderProxy: NSObject, SCNSceneRendererDelegate, @unc
     func apply(item: StageItem, panelRect: CGRect, on screenFrame: CGRect, transform: StageTransform, accent: Color,
                highlightedPartIDs: Set<String>, duration: Double, calm: Bool) {
         guard let panel else { return }
-        let target = transform.appKitRect(forScreenLocal: panelRect, on: screenFrame)
+        let roundedRect = CGRect(
+            x: panelRect.origin.x.rounded(),
+            y: panelRect.origin.y.rounded(),
+            width: max(1, panelRect.size.width.rounded()),
+            height: max(1, panelRect.size.height.rounded())
+        )
+        let target = transform.appKitRect(forScreenLocal: roundedRect, on: screenFrame)
         guard [target.minX, target.minY, target.width, target.height].allSatisfy(\.isFinite),
               target.width >= 1, target.height >= 1 else { return }
-        if target != panelFrame {
-            panel.setFrame(target, display: true)
-            panelFrame = target
+        let time = calm || !duration.isFinite ? 0 : min(max(duration, 0), 10)
+        let first = !hasApplied
+        frameAnimTask?.cancel()
+        frameAnimTask = nil
+        if !first && roundedRect != self.panelRect && time > 0 {
+            let startRect = self.panelRect
+            let endRect = roundedRect
+            let startDate = Date.now
+            frameAnimTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled, let self, let panel = self.panel {
+                    let raw = min(1.0, max(0.0, Date.now.timeIntervalSince(startDate) / time))
+                    let e = CGFloat(raw < 0.5 ? 4 * raw * raw * raw : 1 - pow(-2 * raw + 2, 3) / 2)
+                    let cur = CGRect(
+                        x: (startRect.minX + (endRect.minX - startRect.minX) * e).rounded(),
+                        y: (startRect.minY + (endRect.minY - startRect.minY) * e).rounded(),
+                        width: max(1, (startRect.width + (endRect.width - startRect.width) * e).rounded()),
+                        height: max(1, (startRect.height + (endRect.height - startRect.height) * e).rounded())
+                    )
+                    let appKit = transform.appKitRect(forScreenLocal: cur, on: screenFrame)
+                    if appKit != self.panelFrame {
+                        panel.setFrame(appKit, display: true)
+                        self.panelFrame = appKit
+                    }
+                    self.panelRect = cur
+                    self.emitProjectionsNow()
+                    if raw >= 1.0 { break }
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+                self?.frameAnimTask = nil
+            }
+        } else {
+            if target != panelFrame {
+                panel.setFrame(target, display: true)
+                panelFrame = target
+            }
+            self.panelRect = roundedRect
         }
-        self.panelRect = panelRect
         let alpha = item.opacity.isFinite ? min(max(item.opacity, 0), 1) : 1
         panel.alphaValue = CGFloat(alpha)
         panel.ignoresMouseEvents = alpha < 0.05
 
         let previous = config
-        let first = !hasApplied
         config = item.scene3D ?? Stage3DSceneConfig()
         self.accent = accent
         self.calm = calm
         highlighted = highlightedPartIDs
         hasApplied = true
-        let time = calm || !duration.isFinite ? 0 : min(max(duration, 0), 10)
 
         let cameraChanged = !first && (config.cameraAngles != previous.cameraAngles || config.cameraDistance != previous.cameraDistance)
         if cameraChanged {
@@ -950,6 +988,7 @@ private final class Stage3DRenderProxy: NSObject, SCNSceneRendererDelegate, @unc
 
     func stage3DDragged(dx: CGFloat, dy: CGFloat) {
         guard dx.isFinite, dy.isFinite else { return }
+        onUserDrag?()
         yaw = (yaw - Float(dx) * 0.45).truncatingRemainder(dividingBy: 360)
         pitch = min(max(pitch - Float(dy) * 0.4, -Self.pitchLimit), Self.pitchLimit)
         transaction(0) { placeCamera() }
@@ -1019,8 +1058,11 @@ private final class Stage3DRenderProxy: NSObject, SCNSceneRendererDelegate, @unc
 
     /// Stops everything and lets go of the window, view and scene. The controller is spent afterwards.
     func teardown() {
+        frameAnimTask?.cancel()
+        frameAnimTask = nil
         settleTask?.cancel()
         settleTask = nil
+        onUserDrag = nil
         onProjections = { _ in }
         view?.delegate = nil
         view?.input = nil

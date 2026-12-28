@@ -77,12 +77,68 @@ private func stageIs3DReference(_ ref: String?, sceneIDs: Set<String>) -> Bool {
     return false
 }
 
-private func stageIs3DAttached(_ item: StageItem, sceneIDs: Set<String>) -> Bool {
+private func stagePointsBoundsCenter(_ points: [CGPoint]) -> CGPoint {
+    guard let first = points.first else { return .zero }
+    var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+    for pt in points.dropFirst() {
+        if pt.x < minX { minX = pt.x }
+        if pt.x > maxX { maxX = pt.x }
+        if pt.y < minY { minY = pt.y }
+        if pt.y > maxY { maxY = pt.y }
+    }
+    return CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5)
+}
+
+private func stageEaseInOut(_ t: Double) -> Double {
+    let x = min(max(t, 0), 1)
+    return x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2
+}
+
+private func stageLerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
+private func stageLerp(_ a: CGFloat, _ b: CGFloat, _ t: Double) -> CGFloat { a + (b - a) * CGFloat(t) }
+private func stageLerp(_ a: CGPoint, _ b: CGPoint, _ t: Double) -> CGPoint {
+    CGPoint(x: stageLerp(a.x, b.x, t), y: stageLerp(a.y, b.y, t))
+}
+
+private func stageInterpolateItems(_ current: [StageItem], from previous: [String: StageItem], progress t: Double) -> [StageItem] {
+    guard t < 0.9999 else { return current }
+    return current.map { item in
+        guard let prev = previous[item.id], prev.kind == item.kind else { return item }
+        var out = item
+        out.x = stageLerp(prev.x, item.x, t)
+        out.y = stageLerp(prev.y, item.y, t)
+        out.width = stageLerp(prev.width, item.width, t)
+        out.height = stageLerp(prev.height, item.height, t)
+        out.rotation = stageLerp(prev.rotation, item.rotation, t)
+        out.scale = stageLerp(prev.scale, item.scale, t)
+        out.opacity = stageLerp(prev.opacity, item.opacity, t)
+        out.curve = stageLerp(prev.curve, item.curve, t)
+        out.offset = stageLerp(prev.offset, item.offset, t)
+        if let pf = prev.from, let cf = item.from { out.from = stageLerp(pf, cf, t) }
+        if let pt = prev.to, let ct = item.to { out.to = stageLerp(pt, ct, t) }
+        if prev.points.count == item.points.count, !item.points.isEmpty {
+            out.points = zip(prev.points, item.points).map { stageLerp($0, $1, t) }
+        }
+        return out
+    }
+}
+
+private func stageIs3DAttached(_ item: StageItem, sceneIDs: Set<String>, itemsByID: [String: StageItem]) -> Bool {
     guard !sceneIDs.isEmpty else { return false }
     guard item.kind == .arrow || item.kind == .label else { return false }
-    return stageIs3DReference(item.fromID, sceneIDs: sceneIDs)
+    if stageIs3DReference(item.fromID, sceneIDs: sceneIDs)
         || stageIs3DReference(item.toID, sceneIDs: sceneIDs)
-        || stageIs3DReference(item.anchorID, sceneIDs: sceneIDs)
+        || stageIs3DReference(item.anchorID, sceneIDs: sceneIDs) {
+        return true
+    }
+    if item.kind == .label,
+       let anchorID = item.anchorID,
+       let arrow = itemsByID[anchorID],
+       arrow.kind == .arrow {
+        return stageIs3DReference(arrow.fromID, sceneIDs: sceneIDs)
+            || stageIs3DReference(arrow.toID, sceneIDs: sceneIDs)
+    }
+    return false
 }
 
 private func stageSortedItems(_ items: [StageItem]) -> [StageItem] {
@@ -134,11 +190,13 @@ private struct ResolvedStageTransform {
 private func resolveTransform(
     for item: StageItem,
     in itemsByID: [String: StageItem],
-    at elapsed: Double,
+    at now: Date,
+    motionStarts: [String: Date],
     transform: StageTransform,
     depth: Int = 0
 ) -> ResolvedStageTransform {
-    let t = max(0, stageFinite(elapsed))
+    let start = motionStarts[item.id] ?? now
+    let t = max(0, stageFinite(now.timeIntervalSince(start)))
 
     var baseLogical: CGPoint
     if let anchorID = item.anchorID,
@@ -146,17 +204,31 @@ private func resolveTransform(
        depth < 4,
        let anchorItem = itemsByID[anchorID],
        anchorItem.id != item.id {
-        let anchorResolved = resolveTransform(
-            for: anchorItem,
-            in: itemsByID,
-            at: t,
-            transform: transform,
-            depth: depth + 1
-        )
+        let anchorPoint: CGPoint
+        if anchorItem.kind == .arrow,
+           let geom = resolve2DArrowLogical(
+               anchorItem,
+               in: itemsByID,
+               at: now,
+               motionStarts: motionStarts,
+               transform: transform,
+               depth: depth + 1
+           ) {
+            anchorPoint = geom.midpoint
+        } else {
+            anchorPoint = resolveTransform(
+                for: anchorItem,
+                in: itemsByID,
+                at: now,
+                motionStarts: motionStarts,
+                transform: transform,
+                depth: depth + 1
+            ).logicalCenter
+        }
         let off = stageSafePoint(item.offset)
         baseLogical = CGPoint(
-            x: anchorResolved.logicalCenter.x + off.x,
-            y: anchorResolved.logicalCenter.y + off.y
+            x: anchorPoint.x + off.x,
+            y: anchorPoint.y + off.y
         )
     } else {
         baseLogical = CGPoint(
@@ -187,7 +259,8 @@ private func resolveTransform(
             orbitOrigin = resolveTransform(
                 for: aroundItem,
                 in: itemsByID,
-                at: t,
+                at: now,
+                motionStarts: motionStarts,
                 transform: transform,
                 depth: depth + 1
             ).logicalCenter
@@ -229,7 +302,8 @@ private func resolveTransform(
                 target,
                 at: progress,
                 in: itemsByID,
-                elapsed: t,
+                now: now,
+                motionStarts: motionStarts,
                 transform: transform,
                 depth: depth + 1
             ) {
@@ -376,22 +450,42 @@ private func sampleItemCurveLogical(
     _ target: StageItem,
     at progress: Double,
     in itemsByID: [String: StageItem],
-    elapsed: Double,
+    now: Date,
+    motionStarts: [String: Date],
     transform: StageTransform,
     depth: Int
 ) -> CGPoint? {
     if target.kind == .path || target.kind == .polygon {
         let valid = target.points.filter(stageIsFinitePoint)
         guard valid.count >= 2 else { return nil }
+        let resolved = resolveTransform(
+            for: target,
+            in: itemsByID,
+            at: now,
+            motionStarts: motionStarts,
+            transform: transform,
+            depth: depth + 1
+        )
+        let natural = stagePointsBoundsCenter(valid)
+        let dx = resolved.logicalCenter.x - natural.x
+        let dy = resolved.logicalCenter.y - natural.y
+        let shifted = valid.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        let centroid = stageCentroid(of: shifted)
+        let finalPts = stageTransformPoints(
+            shifted,
+            around: centroid,
+            scale: resolved.scaleMul,
+            rotationDeg: resolved.rotationDeg
+        )
         let closed = target.closed || target.kind == .polygon
-        let smooth = target.kind == .path && target.smooth && valid.count >= 3
+        let smooth = target.kind == .path && target.smooth && finalPts.count >= 3
 
         var samples: [CGPoint] = []
         if smooth {
-            let segments = stageCatmullRomSegments(points: valid, closed: closed)
+            let segments = stageCatmullRomSegments(points: finalPts, closed: closed)
             let stepsPerSeg = 12
             samples.reserveCapacity(segments.count * stepsPerSeg + 1)
-            if let first = valid.first { samples.append(first) }
+            if let first = finalPts.first { samples.append(first) }
             for (p0, c1, c2, p3) in segments {
                 for step in 1...stepsPerSeg {
                     let u = CGFloat(step) / CGFloat(stepsPerSeg)
@@ -399,8 +493,8 @@ private func sampleItemCurveLogical(
                 }
             }
         } else {
-            samples = valid
-            if closed, let first = valid.first {
+            samples = finalPts
+            if closed, let first = finalPts.first {
                 samples.append(first)
             }
         }
@@ -411,7 +505,8 @@ private func sampleItemCurveLogical(
         guard let geom = resolve2DArrowLogical(
             target,
             in: itemsByID,
-            elapsed: elapsed,
+            at: now,
+            motionStarts: motionStarts,
             transform: transform,
             depth: depth
         ) else {
@@ -500,7 +595,8 @@ private func stagePerimeterClipDistance(
 private func resolve2DArrowLogical(
     _ item: StageItem,
     in itemsByID: [String: StageItem],
-    elapsed: Double,
+    at now: Date,
+    motionStarts: [String: Date],
     transform: StageTransform,
     depth: Int = 0
 ) -> StageArrowGeometry? {
@@ -508,7 +604,7 @@ private func resolve2DArrowLogical(
     var startTarget: (StageItem, ResolvedStageTransform)?
     if let fromID = item.fromID, !fromID.isEmpty {
         if depth < 4, let target = itemsByID[fromID], target.id != item.id {
-            let res = resolveTransform(for: target, in: itemsByID, at: elapsed, transform: transform, depth: depth + 1)
+            let res = resolveTransform(for: target, in: itemsByID, at: now, motionStarts: motionStarts, transform: transform, depth: depth + 1)
             rawStart = res.logicalCenter
             startTarget = (target, res)
         } else if let fallbackFrom = item.from, stageIsFinitePoint(fallbackFrom) {
@@ -526,7 +622,7 @@ private func resolve2DArrowLogical(
     var endTarget: (StageItem, ResolvedStageTransform)?
     if let toID = item.toID, !toID.isEmpty {
         if depth < 4, let target = itemsByID[toID], target.id != item.id {
-            let res = resolveTransform(for: target, in: itemsByID, at: elapsed, transform: transform, depth: depth + 1)
+            let res = resolveTransform(for: target, in: itemsByID, at: now, motionStarts: motionStarts, transform: transform, depth: depth + 1)
             rawEnd = res.logicalCenter
             endTarget = (target, res)
         } else if let fallbackTo = item.to, stageIsFinitePoint(fallbackTo) {
@@ -645,18 +741,16 @@ struct StageBackdropView: View {
     let store: StageStore
 
     @Environment(\.accessibilityReduceMotion) private var calm
-    @State private var motionEpoch: Date = .now
+    @State private var transitionActive = false
 
     var body: some View {
         let state = store.state
         let sceneIDs = stageScene3DIDs(in: state.snapshot.items)
-        let items2D = stageSortedItems(
-            state.snapshot.items.filter { $0.kind != .scene3d && !stageIs3DAttached($0, sceneIDs: sceneIDs) }
-        )
-        let itemsByID = Dictionary(uniqueKeysWithValues: state.snapshot.items.map { ($0.id, $0) })
-        let hasMotions = items2D.contains { $0.motion != .none || $0.flow }
+        let rawItemsByID = Dictionary(uniqueKeysWithValues: state.snapshot.items.map { ($0.id, $0) })
+        let hasMotions = state.snapshot.items.contains {
+            $0.kind != .scene3d && !stageIs3DAttached($0, sceneIDs: sceneIDs, itemsByID: rawItemsByID) && ($0.motion != .none || $0.flow)
+        }
         let hasSpotlight = stageHasSpotlight(state.snapshot)
-        let stepAnimDuration = stageSafeDuration(state.snapshot.animationDuration)
 
         GeometryReader { proxy in
             let viewSize = proxy.size
@@ -676,15 +770,26 @@ struct StageBackdropView: View {
                 .animation(calm ? nil : .easeInOut(duration: 0.35), value: state.dimBackdrop)
                 .allowsHitTesting(false)
 
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: calm || !hasMotions)) { timeline in
-                    let elapsed = (calm || !hasMotions) ? 0.0 : max(0.0, timeline.date.timeIntervalSince(motionEpoch))
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: calm || (!hasMotions && !transitionActive))) { timeline in
+                    let now = timeline.date
+                    let rawProgress: Double = (!calm && state.transitionDuration > 0)
+                        ? min(1, max(0, now.timeIntervalSince(state.transitionStart) / state.transitionDuration))
+                        : 1
+                    let liveItems = rawProgress < 1
+                        ? stageInterpolateItems(state.snapshot.items, from: state.previousItems, progress: stageEaseInOut(rawProgress))
+                        : state.snapshot.items
+                    let itemsByID = Dictionary(uniqueKeysWithValues: liveItems.map { ($0.id, $0) })
+                    let items2D = stageSortedItems(
+                        liveItems.filter { $0.kind != .scene3d && !stageIs3DAttached($0, sceneIDs: sceneIDs, itemsByID: itemsByID) }
+                    )
 
                     ZStack(alignment: .topLeading) {
                         ForEach(items2D) { item in
                             let resolved = resolveTransform(
                                 for: item,
                                 in: itemsByID,
-                                at: elapsed,
+                                at: now,
+                                motionStarts: state.motionStarts,
                                 transform: state.transform
                             )
                             let isNew = state.snapshot.newItemIDs.contains(item.id)
@@ -695,7 +800,8 @@ struct StageBackdropView: View {
                                 item: item,
                                 resolved: resolved,
                                 itemsByID: itemsByID,
-                                elapsed: elapsed,
+                                now: now,
+                                motionStarts: state.motionStarts,
                                 transform: state.transform,
                                 accent: state.accent,
                                 isNew: isNew,
@@ -704,10 +810,6 @@ struct StageBackdropView: View {
                                 calm: calm
                             )
                             .id("\(state.deckVersion)::\(item.id)")
-                            .animation(
-                                calm ? nil : .easeInOut(duration: stepAnimDuration),
-                                value: state.snapshot.items
-                            )
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -717,8 +819,16 @@ struct StageBackdropView: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .onChange(of: store.state.deckVersion) {
-            motionEpoch = .now
+        .task(id: store.state.stepGeneration) {
+            let dur = store.state.transitionDuration
+            guard !calm, dur > 0 else {
+                transitionActive = false
+                return
+            }
+            transitionActive = true
+            try? await Task.sleep(for: .seconds(dur + 0.08))
+            guard !Task.isCancelled else { return }
+            transitionActive = false
         }
     }
 }
@@ -729,7 +839,8 @@ private struct Stage2DItemView: View {
     let item: StageItem
     let resolved: ResolvedStageTransform
     let itemsByID: [String: StageItem]
-    let elapsed: Double
+    let now: Date
+    let motionStarts: [String: Date]
     let transform: StageTransform
     let accent: Color
     let isNew: Bool
@@ -781,12 +892,13 @@ private struct Stage2DItemView: View {
                 }
 
             case .path:
+                let flowElapsed = calm ? 0.0 : max(0.0, now.timeIntervalSince(motionStarts[item.id] ?? now))
                 StagePathItemView(
                     item: item,
                     resolved: resolved,
                     transform: transform,
                     itemColor: itemColor,
-                    elapsed: elapsed,
+                    elapsed: flowElapsed,
                     isNew: isNew,
                     isHighlighted: isHighlighted,
                     calm: calm
@@ -808,7 +920,8 @@ private struct Stage2DItemView: View {
                 if let logicalGeom = resolve2DArrowLogical(
                     item,
                     in: itemsByID,
-                    elapsed: elapsed,
+                    at: now,
+                    motionStarts: motionStarts,
                     transform: transform
                 ) {
                     let screenGeom = StageArrowGeometry(
@@ -817,12 +930,13 @@ private struct Stage2DItemView: View {
                         end: stageToScreen(logicalGeom.end, transform: transform),
                         midpoint: stageToScreen(logicalGeom.midpoint, transform: transform)
                     )
+                    let flowElapsed = calm ? 0.0 : max(0.0, now.timeIntervalSince(motionStarts[item.id] ?? now))
                     StageArrowGraphicView(
                         item: item,
                         geometry: screenGeom,
                         transform: transform,
                         itemColor: itemColor,
-                        elapsed: elapsed,
+                        elapsed: flowElapsed,
                         isNew: isNew,
                         isHighlighted: isHighlighted,
                         calm: calm
@@ -1069,14 +1183,12 @@ private struct StagePolygonShapeView: View {
         let dash: [CGFloat] = item.dashed ? [7 * s, 5 * s] : []
         let glowActive = item.glow || isHighlighted
 
-        let baseX = stageFiniteCG(item.x, fallback: 500)
-        let baseY = stageFiniteCG(item.y, fallback: 310)
-        let deltaX = resolved.logicalCenter.x - baseX
-        let deltaY = resolved.logicalCenter.y - baseY
-
         let logicalPoints: [CGPoint]
         let validInput = item.points.filter(stageIsFinitePoint)
         if validInput.count >= 3 {
+            let natural = stagePointsBoundsCenter(validInput)
+            let deltaX = resolved.logicalCenter.x - natural.x
+            let deltaY = resolved.logicalCenter.y - natural.y
             logicalPoints = validInput.map { CGPoint(x: $0.x + deltaX, y: $0.y + deltaY) }
         } else {
             // Regular hexagon fallback when fewer than 3 points are supplied.
@@ -1215,10 +1327,9 @@ private struct StagePathItemView: View {
             let dash: [CGFloat] = item.dashed ? [8 * s, 6 * s] : []
             let glowActive = item.glow || isHighlighted
 
-            let baseX = stageFiniteCG(item.x, fallback: 500)
-            let baseY = stageFiniteCG(item.y, fallback: 310)
-            let deltaX = resolved.logicalCenter.x - baseX
-            let deltaY = resolved.logicalCenter.y - baseY
+            let natural = stagePointsBoundsCenter(validInput)
+            let deltaX = resolved.logicalCenter.x - natural.x
+            let deltaY = resolved.logicalCenter.y - natural.y
             let screenPoints = validInput.map {
                 stageToScreen(CGPoint(x: $0.x + deltaX, y: $0.y + deltaY), transform: transform)
             }
@@ -1447,20 +1558,26 @@ private struct StageAxesItemView: View {
                 Text(xLabelText)
                     .font(.system(size: 12 * ts, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color(0x141416).opacity(0.76), in: Capsule())
-                    .position(x: min(size.width - 18, xEnd - 4), y: min(size.height - 8, originY + 16 * ts))
+                    .fixedSize()
+                    .frame(width: max(20, xEnd - xStart), alignment: .trailing)
+                    .position(x: xStart + max(20, xEnd - xStart) * 0.5, y: min(size.height - 6, originY + 18 * ts))
             }
 
             if !yLabelText.isEmpty {
                 Text(yLabelText)
                     .font(.system(size: 12 * ts, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color(0x141416).opacity(0.76), in: Capsule())
-                    .position(x: min(size.width - 28, originX + 26 * ts), y: max(10, yTop + 4))
+                    .fixedSize()
+                    .frame(width: max(20, xEnd - originX - 10), alignment: .leading)
+                    .position(x: originX + 10 + max(20, xEnd - originX - 10) * 0.5, y: max(12, yTop + 10 * ts))
             }
 
             if !titleText.isEmpty {
@@ -1811,7 +1928,7 @@ struct StageAnnotationView: View {
     let store: StageStore
 
     @Environment(\.accessibilityReduceMotion) private var calm
-    @State private var motionEpoch: Date = .now
+    @State private var transitionActive = false
     @State private var showRotateHint = false
     @State private var shownHintDeckVersion = -1
     @State private var hintTask: Task<Void, Never>? = nil
@@ -1821,29 +1938,40 @@ struct StageAnnotationView: View {
         let projections = store.projections
         let scene3DItems = stageSortedItems(state.snapshot.items.filter { $0.kind == .scene3d })
         let sceneIDs = Set(scene3DItems.map(\.id))
+        let rawItemsByID = Dictionary(uniqueKeysWithValues: state.snapshot.items.map { ($0.id, $0) })
         let items3DAttached = stageSortedItems(
-            state.snapshot.items.filter { stageIs3DAttached($0, sceneIDs: sceneIDs) }
+            state.snapshot.items.filter { stageIs3DAttached($0, sceneIDs: sceneIDs, itemsByID: rawItemsByID) }
         )
-        let itemsByID = Dictionary(uniqueKeysWithValues: state.snapshot.items.map { ($0.id, $0) })
         let hasFlowOrMotion = items3DAttached.contains { item in
             if item.flow { return true }
-            if let fromID = item.fromID, let target = itemsByID[fromID], target.motion != .none { return true }
-            if let toID = item.toID, let target = itemsByID[toID], target.motion != .none { return true }
+            if let fromID = item.fromID, let target = rawItemsByID[fromID], target.motion != .none { return true }
+            if let toID = item.toID, let target = rawItemsByID[toID], target.motion != .none { return true }
             return false
         }
         let hasSpotlight = stageHasSpotlight(state.snapshot)
 
         ZStack(alignment: .topLeading) {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: calm || !hasFlowOrMotion)) { timeline in
-                let elapsed = (calm || !hasFlowOrMotion) ? 0.0 : max(0.0, timeline.date.timeIntervalSince(motionEpoch))
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: calm || (!hasFlowOrMotion && !transitionActive))) { timeline in
+                let now = timeline.date
+                let rawProgress: Double = (!calm && state.transitionDuration > 0)
+                    ? min(1, max(0, now.timeIntervalSince(state.transitionStart) / state.transitionDuration))
+                    : 1
+                let liveItems = rawProgress < 1
+                    ? stageInterpolateItems(state.snapshot.items, from: state.previousItems, progress: stageEaseInOut(rawProgress))
+                    : state.snapshot.items
+                let itemsByID = Dictionary(uniqueKeysWithValues: liveItems.map { ($0.id, $0) })
+                let liveAttached = stageSortedItems(
+                    liveItems.filter { stageIs3DAttached($0, sceneIDs: sceneIDs, itemsByID: itemsByID) }
+                )
 
                 ZStack(alignment: .topLeading) {
-                    ForEach(items3DAttached) { item in
+                    ForEach(liveAttached) { item in
                         let isNew = state.snapshot.newItemIDs.contains(item.id)
                         let isHighlighted = stageIs3DAnnotationHighlighted(item, snapshot: state.snapshot)
                         let isDimmed = hasSpotlight && !isHighlighted
                         let baseOpacity = stageClampedOpacity(item.opacity, fallback: 1.0)
                         let effectiveOpacity = isDimmed ? baseOpacity * 0.28 : baseOpacity
+                        let flowElapsed = calm ? 0.0 : max(0.0, now.timeIntervalSince(state.motionStarts[item.id] ?? now))
 
                         Group {
                             if item.kind == .arrow {
@@ -1852,7 +1980,8 @@ struct StageAnnotationView: View {
                                     projections: projections,
                                     sceneIDs: sceneIDs,
                                     itemsByID: itemsByID,
-                                    elapsed: elapsed,
+                                    now: now,
+                                    motionStarts: state.motionStarts,
                                     transform: state.transform
                                 ) {
                                     let itemColor = (item.color ?? .accent).color(accent: state.accent)
@@ -1861,7 +1990,7 @@ struct StageAnnotationView: View {
                                         geometry: geom,
                                         transform: state.transform,
                                         itemColor: itemColor,
-                                        elapsed: elapsed,
+                                        elapsed: flowElapsed,
                                         isNew: isNew,
                                         isHighlighted: isHighlighted,
                                         calm: calm
@@ -1871,6 +2000,10 @@ struct StageAnnotationView: View {
                                 if let pos = resolve3DLabelScreenPosition(
                                     item: item,
                                     projections: projections,
+                                    sceneIDs: sceneIDs,
+                                    itemsByID: itemsByID,
+                                    now: now,
+                                    motionStarts: state.motionStarts,
                                     transform: state.transform
                                 ) {
                                     StageEntrance(isNew: isNew, calm: calm) { entranceScale, entranceOpacity in
@@ -1897,46 +2030,58 @@ struct StageAnnotationView: View {
 
             // Subtle "Drag to rotate" hint below each visible 3D scene
             ForEach(scene3DItems) { sceneItem in
-                let rect = state.transform.toScreenRect(
-                    center: CGPoint(
-                        x: stageFiniteCG(sceneItem.x, fallback: 500),
-                        y: stageFiniteCG(sceneItem.y, fallback: 310)
-                    ),
-                    size: CGSize(
-                        width: stagePositiveCG(sceneItem.width, fallback: 360, min: 40),
-                        height: stagePositiveCG(sceneItem.height, fallback: 320, min: 40)
+                if !state.dismissed3DHints.contains(sceneItem.id) {
+                    let rect = state.transform.toScreenRect(
+                        center: CGPoint(
+                            x: stageFiniteCG(sceneItem.x, fallback: 500),
+                            y: stageFiniteCG(sceneItem.y, fallback: 310)
+                        ),
+                        size: CGSize(
+                            width: stagePositiveCG(sceneItem.width, fallback: 360, min: 40),
+                            height: stagePositiveCG(sceneItem.height, fallback: 320, min: 40)
+                        )
                     )
-                )
-                let maxY = max(24, stageFiniteCG(state.transform.screenSize.height, fallback: 800) - 118)
-                let hintY = min(rect.maxY + 16, maxY)
-                let hintX = stageFiniteCG(rect.midX, fallback: 500)
+                    let maxY = max(24, stageFiniteCG(state.transform.screenSize.height, fallback: 800) - 118)
+                    let hintY = min(rect.maxY + 16, maxY)
+                    let hintX = stageFiniteCG(rect.midX, fallback: 500)
 
-                HStack(spacing: 5) {
-                    Image(systemName: "hand.draw")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("Drag to rotate")
-                        .font(.system(size: 11, weight: .medium))
+                    HStack(spacing: 5) {
+                        Image(systemName: "hand.draw")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Drag to rotate")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.84))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(0x13141A).opacity(0.80), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.75))
+                    .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
+                    .position(x: hintX, y: hintY)
+                    .opacity(showRotateHint ? 1 : 0)
+                    .animation(calm ? nil : .easeInOut(duration: 0.45), value: showRotateHint)
+                    .allowsHitTesting(false)
                 }
-                .foregroundStyle(.white.opacity(0.84))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(0x13141A).opacity(0.80), in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.75))
-                .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
-                .position(x: hintX, y: hintY)
-                .opacity(showRotateHint ? 1 : 0)
-                .animation(calm ? nil : .easeInOut(duration: 0.45), value: showRotateHint)
-                .allowsHitTesting(false)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .ignoresSafeArea()
         .allowsHitTesting(false)
+        .task(id: store.state.stepGeneration) {
+            let dur = store.state.transitionDuration
+            guard !calm, dur > 0 else {
+                transitionActive = false
+                return
+            }
+            transitionActive = true
+            try? await Task.sleep(for: .seconds(dur + 0.08))
+            guard !Task.isCancelled else { return }
+            transitionActive = false
+        }
         .onAppear {
             triggerRotateHintIfNeeded(deckVersion: store.state.deckVersion, has3D: !scene3DItems.isEmpty)
         }
         .onChange(of: store.state.deckVersion) {
-            motionEpoch = .now
             shownHintDeckVersion = -1
             let has3D = store.state.snapshot.items.contains { $0.kind == .scene3d }
             triggerRotateHintIfNeeded(deckVersion: store.state.deckVersion, has3D: has3D)
@@ -1976,27 +2121,44 @@ struct StageAnnotationView: View {
 private func resolve3DLabelScreenPosition(
     item: StageItem,
     projections: [String: Stage3DAnchorPoint],
+    sceneIDs: Set<String>,
+    itemsByID: [String: StageItem],
+    now: Date,
+    motionStarts: [String: Date],
     transform: StageTransform
 ) -> CGPoint? {
-    guard let anchorID = item.anchorID,
-          let anchor = projections[anchorID],
-          stageIsFinitePoint(anchor.point),
-          anchor.radius.isFinite else {
-        return nil
-    }
+    guard let anchorID = item.anchorID else { return nil }
     let s = stageSafeScale(transform)
     let off = stageSafePoint(item.offset)
-    if abs(off.x) < 0.001 && abs(off.y) < 0.001 {
-        let r = max(12, anchor.radius)
+    if let anchor = projections[anchorID],
+       stageIsFinitePoint(anchor.point),
+       anchor.radius.isFinite {
+        if abs(off.x) < 0.001 && abs(off.y) < 0.001 {
+            let r = max(12, anchor.radius)
+            return CGPoint(
+                x: anchor.point.x + r * 0.72 + 20 * s,
+                y: anchor.point.y - r * 0.72 - 18 * s
+            )
+        }
         return CGPoint(
-            x: anchor.point.x + r * 0.72 + 20 * s,
-            y: anchor.point.y - r * 0.72 - 18 * s
+            x: anchor.point.x + off.x * s,
+            y: anchor.point.y + off.y * s
         )
     }
-    return CGPoint(
-        x: anchor.point.x + off.x * s,
-        y: anchor.point.y + off.y * s
-    )
+    if let arrow = itemsByID[anchorID],
+       arrow.kind == .arrow,
+       let geom = resolve3DArrowScreenGeometry(
+           item: arrow,
+           projections: projections,
+           sceneIDs: sceneIDs,
+           itemsByID: itemsByID,
+           now: now,
+           motionStarts: motionStarts,
+           transform: transform
+       ) {
+        return CGPoint(x: geom.midpoint.x + off.x * s, y: geom.midpoint.y + off.y * s)
+    }
+    return nil
 }
 
 private func resolve3DArrowScreenGeometry(
@@ -2004,7 +2166,8 @@ private func resolve3DArrowScreenGeometry(
     projections: [String: Stage3DAnchorPoint],
     sceneIDs: Set<String>,
     itemsByID: [String: StageItem],
-    elapsed: Double,
+    now: Date,
+    motionStarts: [String: Date],
     transform: StageTransform
 ) -> StageArrowGeometry? {
     let s = stageSafeScale(transform)
@@ -2026,7 +2189,7 @@ private func resolve3DArrowScreenGeometry(
                 return .anchor3D(anchor)
             }
             if let item2D = itemsByID[id] {
-                let res = resolveTransform(for: item2D, in: itemsByID, at: elapsed, transform: transform)
+                let res = resolveTransform(for: item2D, in: itemsByID, at: now, motionStarts: motionStarts, transform: transform)
                 return .item2D(item2D, res)
             }
         }
@@ -2131,23 +2294,36 @@ final class StageControlPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
 
-    override func keyDown(with event: NSEvent) {
+    private func handleShortcut(_ event: NSEvent) -> Bool {
         switch event.keyCode {
         case 49: // Space
             actions.onTogglePlay()
+            return true
         case 123: // Left Arrow
             actions.onPrevious()
+            return true
         case 124: // Right Arrow
             actions.onNext()
+            return true
         case 53: // Escape
             if isPlayingProvider() {
                 actions.onTogglePlay()
             } else {
                 actions.onClose()
             }
+            return true
         default:
-            super.keyDown(with: event)
+            return false
         }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, handleShortcut(event) { return }
+        super.sendEvent(event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !handleShortcut(event) { super.keyDown(with: event) }
     }
 
     func position(on screen: NSScreen) {
@@ -2238,7 +2414,6 @@ struct StageControlPill: View {
                             .lineSpacing(1.5)
                             .lineLimit(2)
                             .foregroundStyle(.white.opacity(0.88))
-                            .textSelection(.enabled)
                     } else if state.stepCount > 0 {
                         Text("Step \(displayStep) of \(state.stepCount)")
                             .font(.system(size: 12.5))
