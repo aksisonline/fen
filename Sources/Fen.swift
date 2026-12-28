@@ -1249,7 +1249,6 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     private let screen = Screen()
     let guide = Guide()
     let whiteboard = WhiteboardController()
-    @ObservationIgnored private var linger: Task<Void, Never>?
     let brains = Connections()
     private var memory = Memory()
     private(set) var front: NSRunningApplication?   // the app the user is in, never Fen itself
