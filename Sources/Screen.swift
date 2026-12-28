@@ -808,7 +808,7 @@ extension Guard {
             if keys.count > 1 || focus?.role == "AXTextArea" { return true }
             if writing { return talks(focus?.label ?? "") }
             // Elsewhere it presses what's selected, or the window's main button. That matters only if something here does.
-            if let focus, ["AXButton", "AXLink", "AXMenuItem", "AXPopUpButton", "AXMenuButton"].contains(focus.role), asksBeforeClicking(role: focus.role, label: focus.label) { return true }
+            if let focus, ["AXButton", "AXLink", "AXMenuItem", "AXPopUpButton", "AXMenuButton"].contains(focus.role), asksBeforeClicking(role: focus.role, label: focus.label, allowAll: false) { return true }
             return page.map { risky($0, allowAll: false) } ?? true
         }
         // Space presses a button that has been tabbed to.
