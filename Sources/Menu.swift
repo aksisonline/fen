@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The menu bar panel: one quiet page, with details a click away.
 struct MenuPanel: View {
-    enum Page: Equatable { case main, models, provider(Provider), looks, access }
+    enum Page: Equatable { case main, models, provider(Provider), looks, voice, access }
 
     @Bindable var me: Assistant
     @State var page = Page.main
@@ -18,7 +18,7 @@ struct MenuPanel: View {
 
     /// Every page is the same size. The menu's window doesn't follow its content, so a taller page would push
     /// its own header, and the way back, out of sight. Long pages scroll under a header that stays.
-    static let size = CGSize(width: 320, height: 444)
+    static let size = CGSize(width: 320, height: 486)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,6 +27,7 @@ struct MenuPanel: View {
             case .models: sub("Model", back: .main) { models }
             case .provider(let p): sub(p.name, back: .models) { ProviderPage(me: me, provider: p) { go(.models) } }
             case .looks: sub("Appearance", back: .main) { looks }
+            case .voice: sub("Voice", back: .main) { voice }
             case .access: sub("Access", back: .main) { access }
             }
         }
@@ -36,6 +37,7 @@ struct MenuPanel: View {
             canUse = AXIsProcessTrusted()
             canPicture = CGPreflightScreenCaptureAccess()
             atLogin = SMAppService.mainApp.status == .enabled
+            me.speaker.refresh()
             Task { await me.brains.refresh() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in open = false }
@@ -74,6 +76,8 @@ struct MenuPanel: View {
             Row("Model", icon: "cpu", value: me.brains.summary, attention: !me.brains.connected.contains(me.brains.provider)) { go(.models) }
             Line()
             Row("Appearance", icon: "paintpalette", dot: me.look) { go(.looks) }
+            Line()
+            Row("Voice", icon: "waveform", value: me.speaker.summary) { go(.voice) }
             Line()
             Row("Access", icon: "hand.raised", value: canUse ? (canPicture ? "On" : "Pictures off") : "Needs you", attention: !canUse) { go(.access) }
         }
@@ -238,6 +242,65 @@ struct MenuPanel: View {
                 }
                 .buttonStyle(.plain).help(c.animal).accessibilityLabel("\(c.rawValue), \(c.animal)").accessibilityAddTraits(on ? .isSelected : [])
             }
+        }
+    }
+
+    // MARK: Voice
+
+    @ViewBuilder private var voice: some View {
+        Card {
+            Switch("Speak replies", icon: "waveform", isOn: .init(get: { me.speaker.on }, set: { me.speaker.on = $0 }))
+        }
+        if me.speaker.on {
+            Card {
+                HStack(spacing: 6) {
+                    ForEach(Speaker.Pace.allCases) { p in
+                        let on = me.speaker.pace == p
+                        Button { me.speaker.pace = p } label: {
+                            Text(p.title).font(.system(size: 12, weight: on ? .semibold : .regular))
+                                .padding(.horizontal, 10).frame(height: 26)
+                                .background(.primary.opacity(on ? 0.12 : 0.04), in: .capsule)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Test") {
+                        Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName). How can I help?") }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 10).frame(height: 44)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Voice").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 4)
+                Card {
+                    ForEach(Array(me.speaker.available.enumerated()), id: \.element.id) { i, option in
+                        if i > 0 { Line(inset: 12) }
+                        let on = me.speaker.selected?.id == option.id
+                        Button {
+                            me.speaker.voiceID = option.id
+                            Task { await me.speakOutLoud("Hi, I’m \(me.look.displayName).") }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(option.label).font(.system(size: 13, weight: on ? .medium : .regular)).lineLimit(1)
+                                if option.isSiri {
+                                    Text("Siri").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6).frame(height: 17)
+                                        .background(.primary.opacity(0.07), in: .capsule)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(me.look.color).opacity(on ? 1 : 0)
+                            }
+                            .padding(.horizontal, 12).frame(height: 36).background(.primary.opacity(on ? 0.045 : 0)).contentShape(.rect)
+                        }
+                        .buttonStyle(Hover()).accessibilityAddTraits(on ? .isSelected : [])
+                    }
+                }
+            }
+            Note("Uses Apple’s on-device voices. Download more Siri voices in System Settings › Accessibility › Read & Speak.")
+        } else {
+            Note("Fen speaks replies and questions out loud using Apple’s on-device Siri voices. Audio never leaves this Mac.")
         }
     }
 

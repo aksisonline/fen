@@ -765,6 +765,8 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     private var job: Task<Void, Never>?
     private var idle: Task<Void, Never>?
     private let voice = Voice()
+    let speaker = Speaker()
+    @ObservationIgnored private var micPausedForSpeech = false
     private let screen = Screen()
     let guide = Guide()
     let brains = Connections()
@@ -859,13 +861,38 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         let pull = min(1, far / 140) / max(far, 1), new = CGSize(width: dx * pull, height: dy * pull)
         if abs(new.width - gaze.width) + abs(new.height - gaze.height) > 0.3 { looked = .now; gaze = new }
     }
+    /// Speaks `text` out loud while pausing the mic so Fen never transcribes its own voice.
+    func speakOutLoud(_ text: String) async {
+        guard speaker.on else { return }
+        let shouldPause = listening && !micPausedForSpeech
+        if shouldPause { micPausedForSpeech = true; voice.stop() }
+        defer {
+            if shouldPause {
+                micPausedForSpeech = false
+                if listening {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(180))
+                        if self.listening, !self.speaker.speaking, !self.micPausedForSpeech { self.voice.start() }
+                    }
+                }
+            }
+        }
+        await speaker.say(text)
+    }
     /// Show a message long enough to read, then go back to listening or resting.
-    private func flash(_ text: String, upset: Bool = false) {
+    private func flash(_ text: String, upset: Bool = false, speak: Bool = true) {
         self.upset = upset
+        speaker.stop()
         show(.reply, text)
         job = Task {
             while guide.pen != nil, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)) } // it can't be read until Fen has finished drawing
-            try? await Task.sleep(for: .seconds(max(2.2, Double(text.count) / 14)))
+            guard !Task.isCancelled else { return }
+            if speak, speaker.on {
+                await speakOutLoud(text)
+                try? await Task.sleep(for: .seconds(0.8))
+            } else {
+                try? await Task.sleep(for: .seconds(max(2.2, Double(text.count) / 14)))
+            }
             for _ in 0..<75 where guide.underMouse && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(400)) } // still being read, or copied; half a minute at most
             guard !Task.isCancelled else { return }
             if tour == .go, !upset { tour = nil } // it worked, so there's nothing left to show
@@ -873,11 +900,12 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         }
     }
     func toggle() {
-        if phase == .question, !listening { return openMicrophone() } // to answer it
+        if phase == .question, !listening { speaker.stop(); return openMicrophone() } // to answer it
         listening || busy ? end() : begin()
     }
     func begin() {
         guard !listening else { return }
+        speaker.stop()
         job?.cancel()
         show(.listening)
         openMicrophone()
@@ -892,6 +920,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     }
     func end() {
         if listening || busy { Sound.rest.play() }
+        speaker.stop()
         voice.stop()
         listening = false
         Claude.cool()
@@ -901,6 +930,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
     }
     private func cancelJob() {
         next = nil
+        speaker.stop()
         job?.cancel()
         pending?.answer(false)
         asked?.answer(nil)
@@ -930,7 +960,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         if ["stop", "cancel", "never mind", "nevermind", "stop listening", "goodbye", "bye", "that's all"].contains(word) {
             guard busy else { return end() }
             cancelJob()
-            return flash("Stopped")
+            return flash("Stopped", speak: false)
         }
         if phase == .question { asked?.answer(text); return }
         if !busy, !guide.marks.isEmpty, ["clear", "clear it", "clear that", "clear the screen", "clear the drawings", "hide that", "remove that", "remove the drawings", "got it"].contains(word) { guide.wipe(); return show(.listening) }
@@ -939,6 +969,7 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         if phase == .working { show(.working, "Next: " + text) } // heard, and it'll get to it
     }
     func ask(_ text: String) {
+        speaker.stop()
         if busy { cancelJob() } else { job?.cancel() }
         if let opened = Shortcut.run(text) { stopWatchingEscape(); Sound.done.play(); return flash(opened) }
         freshen()
@@ -980,7 +1011,10 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         guard escapes.isEmpty else { return }
         let seen: (NSEvent) -> Void = { [weak self] e in
             guard let self, e.keyCode == 53 else { return }
-            if Date.now.timeIntervalSince(lastEscape) < 0.7, busy { cancelJob(); flash("Stopped") }
+            if Date.now.timeIntervalSince(lastEscape) < 0.7 {
+                if busy { cancelJob(); flash("Stopped", speak: false) }
+                else if speaker.speaking { speaker.stop() }
+            }
             lastEscape = .now
         }
         escapes = [NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: seen), NSEvent.addLocalMonitorForEvents(matching: .keyDown) { seen($0); return $0 }]
@@ -1005,11 +1039,13 @@ enum Phase: Equatable { case rest, listening, working, reply, ask, question }
         let said = await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
             asked = Question(text: text, choices: choices) { [weak self] said in
                 guard let self, asked != nil else { return } // answered once
+                speaker.stop()
                 asked = nil
                 done.resume(returning: said)
             }
             show(.question)
             Sound.ask.play()
+            Task { [weak self] in guard let self, self.asked?.text == text else { return }; await self.speakOutLoud(text) }
             Task { try? await Task.sleep(for: .seconds(180)); if asked?.text == text { asked?.answer(nil) } } // they've walked off
         }
         if !Task.isCancelled { show(.working, "Thinking") }
@@ -1037,12 +1073,15 @@ struct Dot: View {
     var effort = false          // pulling or typing
     var work = Work.doing
     var sad = false             // the reply is bad news
+    var speaking = false
+    var speechBeat = 0
     var hobby: Hobby?
     @State private var pose = Pose()
     @State private var blink = false
     @State private var pokes = 0
     @State private var slept = false
     @State private var last: Trick?
+    @State private var beatTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var calm
 
     /// Everything that moves, in fractions of its size.
@@ -1075,6 +1114,22 @@ struct Dot: View {
             .contentShape(.rect)
             .modifier(Poke(on: pokable && alive && phase == .rest) { pokes += 1 })
             .accessibilityHidden(true)
+            .onChange(of: speechBeat) {
+                guard speaking, !calm else { return }
+                beatTask?.cancel()
+                withAnimation(.easeOut(duration: 0.07)) { pose.talk = .random(in: 0.35...0.8) }
+                beatTask = Task {
+                    try? await Task.sleep(for: .milliseconds(110))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.08)) { pose.talk = speaking ? 0.08 : 0 }
+                }
+            }
+            .onChange(of: speaking) {
+                if !speaking {
+                    beatTask?.cancel()
+                    withAnimation(.spring(duration: 0.25, bounce: 0.2)) { pose.talk = 0 }
+                }
+            }
             .task(id: [AnyHashable(phase), AnyHashable(alive), AnyHashable(calm), AnyHashable(pokes), AnyHashable(asleep), AnyHashable(work), AnyHashable(hobby)]) { if alive { await live() } }
             .task(id: alive) {
                 guard alive else { return }
@@ -1267,10 +1322,12 @@ struct Dot: View {
                 guard await go(0.3, soft, { $0.eyes.width = 0; $0.slide = 0 }) else { return }
             } else { guard await any([.spin, .bounce, .dance, .nod]) else { return } }
             // Says it.
-            for _ in 0..<7 {
-                guard await go(.random(in: 0.09...0.15), .easeOut(duration: 0.08), { $0.talk = .random(in: 0.3...0.75) }), await go(.random(in: 0.07...0.12), .easeOut(duration: 0.08), { $0.talk = 0.08 }) else { return }
+            if !speaking {
+                for _ in 0..<7 {
+                    guard await go(.random(in: 0.09...0.15), .easeOut(duration: 0.08), { $0.talk = .random(in: 0.3...0.75) }), await go(.random(in: 0.07...0.12), .easeOut(duration: 0.08), { $0.talk = 0.08 }) else { return }
+                }
+                _ = await go(0, soft) { $0.talk = 0 }
             }
-            _ = await go(0, soft) { $0.talk = 0 }
         }
     }
 
@@ -1407,7 +1464,11 @@ struct Bubble: View {
             }
             .padding(.leading, 14).padding(.trailing, 7).padding(.vertical, 7)
         case .reply:
-            words(me.caption, cut: .tail).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 10)
+            HStack(alignment: .top, spacing: 10) {
+                words(me.caption, cut: .tail).textSelection(.enabled)
+                if me.speaker.speaking { stop }
+            }
+            .padding(.leading, 14).padding(.trailing, me.speaker.speaking ? 7 : 14).padding(.vertical, 10)
         case .question:
             if let q = me.asked { Asking(me: me, question: q) }
         case .ask:
@@ -1608,6 +1669,7 @@ final class BodyHost: NSHostingView<DotBody> {
             Updates.check()
             Mark.check()
             Tidy.check()
+            Speaker.check()
             Guard.check()
             exit(0)
         }
